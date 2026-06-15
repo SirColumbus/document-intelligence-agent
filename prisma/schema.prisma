@@ -1,0 +1,157 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  EXTRACTED
+  FAILED
+}
+
+enum DocumentType {
+  CONTRACT
+  INVOICE
+  REPORT
+  FINANCIAL_STATEMENT
+  UNKNOWN
+}
+
+enum ArtifactType {
+  SUMMARY
+  KEY_CLAUSES
+  DATA_TABLE
+  HTML_REPORT
+  RISK_FLAGS
+}
+
+enum AuditAction {
+  DOCUMENT_UPLOADED
+  EXTRACTION_STARTED
+  EXTRACTION_COMPLETED
+  EXTRACTION_FAILED
+  ARTIFACT_GENERATED
+  ARTIFACT_REFINED
+  ARTIFACT_EXPORTED
+  DOCUMENT_DELETED
+}
+
+model Document {
+  id             String         @id @default(cuid())
+  userId         String
+  fileName       String
+  mimeType       String
+  sizeBytes      Int
+  storagePath    String
+  status         DocumentStatus @default(PENDING)
+  documentType   DocumentType   @default(UNKNOWN)
+  rawText        String?
+  pageCount      Int?
+  failureReason  String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  extraction     Extraction?
+  artifacts      Artifact[]
+  conversations  AgentConversation[]
+  chunks         DocumentChunk[]
+  auditEvents    AuditEvent[]
+
+  @@index([userId, createdAt])
+  @@index([userId, status])
+}
+
+model Extraction {
+  id          String       @id @default(cuid())
+  documentId  String       @unique
+  document    Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  type        DocumentType
+  fields      Json
+  confidence  Float
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+model Artifact {
+  id                String            @id @default(cuid())
+  documentId        String
+  document          Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  type              ArtifactType
+  currentVersionId  String?
+  versions          ArtifactVersion[]
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@unique([documentId, type])
+  @@index([documentId])
+}
+
+model ArtifactVersion {
+  id             String       @id @default(cuid())
+  artifactId     String
+  artifact       Artifact     @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  versionNumber  Int
+  content        String
+  format         String
+  refinePrompt   String?
+  createdBy      String
+  createdAt      DateTime     @default(now())
+
+  @@unique([artifactId, versionNumber])
+  @@index([artifactId, versionNumber])
+}
+
+model AgentConversation {
+  id          String         @id @default(cuid())
+  documentId  String
+  document    Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId      String
+  messages    AgentMessage[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@index([userId, documentId])
+}
+
+model AgentMessage {
+  id              String             @id @default(cuid())
+  conversationId  String
+  conversation    AgentConversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role            String
+  content         String
+  createdAt       DateTime           @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+model DocumentChunk {
+  id          String    @id @default(cuid())
+  documentId  String
+  document    Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content     String
+  pageNumber  Int?
+  section     String?
+  position    Int
+  embedding   Json?
+  createdAt   DateTime  @default(now())
+
+  @@index([documentId, position])
+}
+
+model AuditEvent {
+  id          String      @id @default(cuid())
+  userId      String
+  documentId  String?
+  document    Document?   @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  action      AuditAction
+  metadata    Json?
+  createdAt   DateTime    @default(now())
+
+  @@index([userId, createdAt])
+  @@index([documentId, createdAt])
+}
