@@ -9,9 +9,9 @@ import type { ApiSuccessResponse } from "@/types/api";
 export const dynamic = "force-dynamic";
 
 type RouteContext = {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 };
 
 type ExtractResponse = {
@@ -23,13 +23,15 @@ export async function POST(
   _request: Request,
   context: RouteContext
 ): Promise<NextResponse<ApiSuccessResponse<ExtractResponse> | ReturnType<typeof toApiError>["body"]>> {
+  const { id } = await context.params;
+
   try {
     const { userId } = await auth();
     if (!userId) {
       throw unauthorized();
     }
 
-    const document = await getOwnedDocument(context.params.id, userId);
+    const document = await getOwnedDocument(id, userId);
     assertDocumentCanStartProcessing(document);
 
     await inngest.send({
@@ -47,7 +49,7 @@ export async function POST(
       }
     });
   } catch (error) {
-    logServerError("Document extraction queue failed.", error, { documentId: context.params.id });
+    logServerError("Document extraction queue failed.", error, { documentId: id });
     const apiError = toApiError(error);
     return NextResponse.json(apiError.body, { status: apiError.status });
   }

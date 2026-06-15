@@ -1,17 +1,19 @@
 type DocumentDetailPageProps = {
-  params: {
+  params: Promise<{
     id: string;
-  };
+  }>;
 };
 
-export default function DocumentDetailPage({ params }: DocumentDetailPageProps): JSX.Element {
+export default async function DocumentDetailPage({ params }: DocumentDetailPageProps): Promise<JSX.Element> {
+  const { id } = await params;
+
   return (
     <main className="grid min-h-screen bg-paper lg:grid-cols-[3fr_2fr]">
       <section className="border-r border-line px-6 py-8">
         <div className="mb-6 rounded-lg border border-line bg-white p-5 shadow-sm">
           <p className="text-xs font-semibold uppercase tracking-wide text-accent">Document</p>
           <h1 className="mt-2 text-xl font-semibold text-ink">Processing document</h1>
-          <p className="mt-1 text-sm text-slate-600">ID: {params.id}</p>
+          <p className="mt-1 text-sm text-slate-600">ID: {id}</p>
           <div className="mt-4 inline-flex rounded-full bg-warning/10 px-3 py-1 text-xs font-medium text-warning">
             PENDING
           </div>
