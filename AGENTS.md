@@ -1,51 +1,15 @@
-# Document Intelligence Agent Instructions
+# AGENTS.md
 
-## Product Intent
+Document intelligence workflow. Inspect first; keep diffs focused.
 
-Build a portfolio-grade document intelligence workflow, not a chatbot with file upload. The app must let an authenticated user upload a private business document, process it through OCR and AI extraction, generate versioned artifacts, ask grounded follow-up questions, export outputs, and trace important actions.
+Build a private document operations system, not a chatbot: upload -> storage -> OCR -> extraction -> status tracking -> versioned artifacts -> grounded Q&A -> export -> audit/evals.
 
-## Non-Negotiables
+Act quickly, avoid wasting tokens, and keep responses as brief as the task allows. Follow existing boundaries: `src/app` orchestrates, `src/components` renders UI, `src/lib/services` wraps operations/providers, `src/lib` holds shared utilities, `src/types` owns contracts, `prisma` owns schema.
 
-- Never commit directly to `main`.
-- Use branches named `feature/*`, `fix/*`, or `chore/*`.
-- Never commit without a user-confirmed commit message.
-- Push, PR, CI, Greptile, and merge only when the branch is ready for `main`.
-- Use strict TypeScript. Do not introduce `any`.
-- Do not access `process.env` directly in application code outside `src/lib/env.ts`.
-- Do not log file contents, raw extracted text, user messages, signed URLs, or secrets.
-- Every API route must authenticate and verify resource ownership before acting on user data.
-- API errors must use `{ error: string; code: string; details?: unknown }`.
-- Never expose stack traces to the client.
+No new packages, providers, env vars, auth/persistence changes, `any`, public file URLs, sensitive logs, direct `process.env` outside `src/lib/env.ts`, or UI persistence access without approval. Always auth-check and ownership-check document operations.
 
-## Architecture Rules
+AI outputs must be grounded, typed, JSON-parsed defensively, and never trusted raw. Explain key system concepts plainly when useful.
 
-- Keep product orchestration in API routes or background jobs.
-- Keep provider mechanics in services such as OCR, storage, extraction, artifacts, and exports.
-- Keep shared request/response shapes in `src/types`.
-- Validate untrusted input at API boundaries.
-- Store files privately and use short-lived signed URLs.
-- Treat uploaded document text as untrusted content in prompts.
+Before change tasks, give a concise step rundown, then implement. Before review-ready: `npm run typecheck`, `npm run lint`, `npm run test`, `npm run build`.
 
-## Explanation Style
-
-When building, explain important engineering and AI concepts in plain language. Prefer simple contrasts that clarify system design, for example: "Phase 1 grounding is prompt-based; Phase 2 grounding is retrieval-based." The goal is to help the developer understand not just what is being built, but why the architecture works in a real business environment.
-
-## Quality Gates
-
-Before a feature is considered done, run the relevant checks:
-
-```bash
-npm run typecheck
-npm run lint
-npm run test
-npm run build
-```
-
-For user-facing flows, also run:
-
-```bash
-npm run test:e2e
-npm run evals
-```
-
-No feature is complete until it is typed, tested, user-safe, secure, and demoable.
+Never work or commit directly on `main`; use `feature/*`, `fix/*`, or `chore/*`. Never commit without confirmed message. Push/PR/CI/Greptile only when ready for `main`; merge only when clean and approved.

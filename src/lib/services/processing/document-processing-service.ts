@@ -1,4 +1,6 @@
-import { prisma } from "@/lib/server/prisma";
+import { getPrisma } from "@/lib/server/prisma";
+import { AppError } from "@/lib/api-error";
+import { recordAuditEvent } from "@/lib/services/audit-service";
 import {
   getOwnedDocument,
   markDocumentExtracted,
@@ -20,7 +22,7 @@ export type ProcessDocumentResult = {
 };
 
 function getFailureReason(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
+  if (error instanceof AppError && error.message.trim().length > 0) {
     return error.message;
   }
 
@@ -29,8 +31,18 @@ function getFailureReason(error: unknown): string {
 
 export async function processDocument(input: ProcessDocumentInput): Promise<ProcessDocumentResult> {
   try {
+    const prisma = getPrisma();
+
     const document = await getOwnedDocument(input.documentId, input.userId);
     await markDocumentProcessing(document.id);
+    await recordAuditEvent({
+      userId: input.userId,
+      documentId: document.id,
+      action: "EXTRACTION_STARTED",
+      metadata: {
+        previousStatus: document.status
+      }
+    });
 
     const ocrResult = await extractRawText({
       storagePath: document.storagePath,
@@ -38,17 +50,18 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
     });
 
     const extraction = await extractStructuredFields(ocrResult.rawText);
+    const documentType = document.documentType === "UNKNOWN" ? extraction.documentType : document.documentType;
 
     await prisma.extraction.upsert({
       where: { documentId: document.id },
       update: {
-        type: extraction.documentType,
+        type: documentType,
         fields: extraction.fields,
         confidence: extraction.confidence
       },
       create: {
         documentId: document.id,
-        type: extraction.documentType,
+        type: documentType,
         fields: extraction.fields,
         confidence: extraction.confidence
       }
@@ -57,8 +70,18 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
     await markDocumentExtracted({
       documentId: document.id,
       rawText: ocrResult.rawText,
-      documentType: extraction.documentType,
+      documentType,
       pageCount: ocrResult.pageCount
+    });
+    await recordAuditEvent({
+      userId: input.userId,
+      documentId: document.id,
+      action: "EXTRACTION_COMPLETED",
+      metadata: {
+        documentType,
+        confidence: extraction.confidence,
+        pageCount: ocrResult.pageCount
+      }
     });
 
     return {
@@ -68,7 +91,19 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
   } catch (error) {
     const failureReason = getFailureReason(error);
     logServerError("Document processing failed.", error, { documentId: input.documentId });
-    await markDocumentFailed(input.documentId, failureReason);
+    try {
+      await markDocumentFailed(input.documentId, failureReason);
+    } catch (statusError) {
+      logServerError("Could not mark failed document.", statusError, { documentId: input.documentId });
+    }
+    await recordAuditEvent({
+      userId: input.userId,
+      documentId: input.documentId,
+      action: "EXTRACTION_FAILED",
+      metadata: {
+        reason: failureReason
+      }
+    });
 
     return {
       documentId: input.documentId,

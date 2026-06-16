@@ -1,10 +1,13 @@
-import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { inngest } from "@/inngest/client";
+import { recordAuditEvent } from "@/lib/services/audit-service";
 import { assertDocumentCanStartProcessing, getOwnedDocument } from "@/lib/services/document-service";
-import { toApiError, unauthorized } from "@/lib/api-error";
+import { processDocument } from "@/lib/services/processing/document-processing-service";
+import { requireCurrentUser } from "@/lib/auth/supabase-server";
+import { isProductionRuntime, requireDatabaseUrl } from "@/lib/env";
+import { AppError, toApiError } from "@/lib/api-error";
 import { logServerError } from "@/lib/server/logger";
-import type { ApiSuccessResponse } from "@/types/api";
+import type { ApiSuccessResponse, QueueExtractionResponse } from "@/types/api";
 
 export const dynamic = "force-dynamic";
 
@@ -14,31 +17,46 @@ type RouteContext = {
   }>;
 };
 
-type ExtractResponse = {
-  documentId: string;
-  queued: boolean;
-};
-
 export async function POST(
   _request: Request,
   context: RouteContext
-): Promise<NextResponse<ApiSuccessResponse<ExtractResponse> | ReturnType<typeof toApiError>["body"]>> {
+): Promise<NextResponse<ApiSuccessResponse<QueueExtractionResponse> | ReturnType<typeof toApiError>["body"]>> {
   const { id } = await context.params;
 
   try {
-    const { userId } = await auth();
-    if (!userId) {
-      throw unauthorized();
-    }
+    requireDatabaseUrl();
 
-    const document = await getOwnedDocument(id, userId);
+    const user = await requireCurrentUser();
+    const document = await getOwnedDocument(id, user.id);
     assertDocumentCanStartProcessing(document);
 
-    await inngest.send({
-      name: "document/process.requested",
-      data: {
+    try {
+      await inngest.send({
+        name: "document/process.requested",
+        data: {
+          documentId: document.id,
+          userId: user.id
+        }
+      });
+    } catch (queueError) {
+      logServerError("Document extraction queue unavailable.", queueError, { documentId: document.id });
+
+      if (isProductionRuntime()) {
+        throw new AppError("Could not queue extraction. Please try again.", "PROCESSING_FAILED", 500);
+      }
+
+      await processDocument({
         documentId: document.id,
-        userId
+        userId: user.id
+      });
+    }
+
+    await recordAuditEvent({
+      userId: user.id,
+      documentId: document.id,
+      action: "EXTRACTION_QUEUED",
+      metadata: {
+        status: document.status
       }
     });
 

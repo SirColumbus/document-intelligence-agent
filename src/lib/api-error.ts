@@ -43,6 +43,18 @@ export function unauthorized(): AppError {
   return new AppError("You must be signed in to continue.", "UNAUTHORIZED", 401);
 }
 
+export function authNotConfigured(): AppError {
+  return new AppError("Authentication is not configured for this environment.", "INTERNAL_ERROR", 500);
+}
+
+export function databaseNotConfigured(): AppError {
+  return new AppError("Database access is not configured for this environment.", "INTERNAL_ERROR", 500);
+}
+
+export function storageNotConfigured(): AppError {
+  return new AppError("Private file storage is not configured for this environment.", "INTERNAL_ERROR", 500);
+}
+
 export function forbidden(): AppError {
   return new AppError("You do not have access to this resource.", "FORBIDDEN", 403);
 }

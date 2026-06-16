@@ -1,8 +1,11 @@
 import { test, expect } from "@playwright/test";
 
-test("home page exposes core entry points", async ({ page }) => {
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Document Intelligence Agent" })).toBeVisible();
-  await expect(page.getByRole("link", { name: /Upload a document/i })).toBeVisible();
-  await expect(page.getByRole("link", { name: /Open library/i })).toBeVisible();
+test("auth route exposes the login workflow entry point", async ({ page }) => {
+  await page.goto("/auth?mode=login");
+  await expect(page).toHaveURL(/\/auth\?mode=login/);
+  await expect(
+    page.getByRole("heading", {
+      name: /Add Supabase keys to run protected workflows|Log into your account/i
+    })
+  ).toBeVisible();
 });

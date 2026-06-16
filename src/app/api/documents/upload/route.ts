@@ -1,23 +1,60 @@
-import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/server/prisma";
+import { getPrisma } from "@/lib/server/prisma";
 import { validateUploadFile } from "@/lib/validation/upload";
 import { createDocument, markDocumentFailed } from "@/lib/services/document-service";
+import { recordAuditEvent } from "@/lib/services/audit-service";
 import { storePrivateFile } from "@/lib/services/storage-service";
-import { badRequest, toApiError, unauthorized } from "@/lib/api-error";
+import { requireCurrentUser } from "@/lib/auth/supabase-server";
+import { requireDatabaseUrl, requireSupabaseStorageConfig } from "@/lib/env";
+import { badRequest, toApiError } from "@/lib/api-error";
 import { logServerError } from "@/lib/server/logger";
+import { MAX_PIPELINE_NAME_LENGTH } from "@/lib/constants";
 import type { ApiSuccessResponse, UploadDocumentResponse } from "@/types/api";
+import type { DocumentType } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
+
+const acceptedDocumentTypes = ["CONTRACT", "INVOICE", "REPORT", "FINANCIAL_STATEMENT"] as const satisfies readonly DocumentType[];
+
+function parsePipelineName(value: FormDataEntryValue | null, fallback: string): string {
+  if (typeof value !== "string") {
+    return fallback;
+  }
+
+  const name = value.trim();
+  if (name.length === 0) {
+    throw badRequest("Pipeline name is required.");
+  }
+
+  if (name.length > MAX_PIPELINE_NAME_LENGTH) {
+    throw badRequest("Pipeline name must be 50 characters or fewer.", { maxLength: MAX_PIPELINE_NAME_LENGTH });
+  }
+
+  return name;
+}
+
+function parseDocumentType(value: FormDataEntryValue | null): DocumentType {
+  if (value === null || value === "AUTO" || value === "AUTO_DETECT") {
+    return "UNKNOWN";
+  }
+
+  if (typeof value === "string" && acceptedDocumentTypes.includes(value as (typeof acceptedDocumentTypes)[number])) {
+    return value as DocumentType;
+  }
+
+  throw badRequest("Unsupported document type.", {
+    documentType: typeof value === "string" ? value : "non-string"
+  });
+}
 
 export async function POST(request: Request): Promise<NextResponse<ApiSuccessResponse<UploadDocumentResponse> | ReturnType<typeof toApiError>["body"]>> {
   let pendingDocumentId: string | null = null;
 
   try {
-    const { userId } = await auth();
-    if (!userId) {
-      throw unauthorized();
-    }
+    requireDatabaseUrl();
+
+    const user = await requireCurrentUser();
+    requireSupabaseStorageConfig();
 
     const formData = await request.formData();
     const file = formData.get("file");
@@ -26,18 +63,22 @@ export async function POST(request: Request): Promise<NextResponse<ApiSuccessRes
     }
 
     validateUploadFile(file);
+    const pipelineName = parsePipelineName(formData.get("pipelineName"), file.name);
+    const documentType = parseDocumentType(formData.get("documentType"));
+    const prisma = getPrisma();
 
     const placeholderDocument = await createDocument({
-      userId,
-      fileName: file.name,
+      userId: user.id,
+      fileName: pipelineName,
       mimeType: file.type,
       sizeBytes: file.size,
-      storagePath: "pending"
+      storagePath: "pending",
+      documentType
     });
     pendingDocumentId = placeholderDocument.id;
 
     const storagePath = await storePrivateFile({
-      userId,
+      userId: user.id,
       documentId: placeholderDocument.id,
       fileName: file.name,
       file
@@ -46,6 +87,17 @@ export async function POST(request: Request): Promise<NextResponse<ApiSuccessRes
     const document = await prisma.document.update({
       where: { id: placeholderDocument.id },
       data: { storagePath }
+    });
+
+    await recordAuditEvent({
+      userId: user.id,
+      documentId: document.id,
+      action: "DOCUMENT_UPLOADED",
+      metadata: {
+        fileName: document.fileName,
+        mimeType: document.mimeType,
+        sizeBytes: document.sizeBytes
+      }
     });
 
     return NextResponse.json({

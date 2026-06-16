@@ -1,4 +1,6 @@
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_PIPELINE_NAME_LENGTH = 50;
+export const MAX_PIPELINE_DESCRIPTION_LENGTH = 500;
 
 export const ACCEPTED_MIME_TYPES = [
   "application/pdf",
@@ -11,5 +13,8 @@ export const ACCEPTED_MIME_TYPES = [
 export type AcceptedMimeType = (typeof ACCEPTED_MIME_TYPES)[number];
 
 export const ACCEPTED_EXTENSIONS = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".docx"] as const;
+
+export const UPLOAD_DOCUMENT_TYPE_VALUES = ["AUTO", "CONTRACT", "INVOICE", "REPORT", "FINANCIAL_STATEMENT"] as const;
+export type UploadDocumentTypeValue = (typeof UPLOAD_DOCUMENT_TYPE_VALUES)[number];
 
 export const RAW_TEXT_PROMPT_LIMIT = 100_000;
