@@ -1,5 +1,10 @@
-import { validateUploadFile } from "@/lib/validation/upload";
-import { MAX_PIPELINE_DESCRIPTION_LENGTH, MAX_UPLOAD_BYTES } from "@/lib/constants";
+import {
+  parseUploadDocumentTypeHint,
+  parseUploadName,
+  validateUploadDescription,
+  validateUploadFile
+} from "@/lib/validation/upload";
+import { MAX_PIPELINE_DESCRIPTION_LENGTH, MAX_PIPELINE_NAME_LENGTH, MAX_UPLOAD_BYTES } from "@/lib/constants";
 import { validateClientUploadFile, validateUploadFormBeforeSubmit } from "@/lib/client/upload-validation";
 
 describe("validateUploadFile", () => {
@@ -23,6 +28,16 @@ describe("validateUploadFile", () => {
     ).toThrow("Unsupported file type.");
   });
 
+  it("rejects unsupported file extensions", () => {
+    expect(() =>
+      validateUploadFile({
+        name: "contract.txt",
+        type: "application/pdf",
+        size: 1024
+      })
+    ).toThrow("Unsupported file extension.");
+  });
+
   it("rejects files larger than 20MB", () => {
     expect(() =>
       validateUploadFile({
@@ -31,6 +46,56 @@ describe("validateUploadFile", () => {
         size: 21 * 1024 * 1024
       })
     ).toThrow("File must be 20MB or smaller.");
+  });
+
+  it("rejects missing file names", () => {
+    expect(() =>
+      validateUploadFile({
+        name: " ",
+        type: "application/pdf",
+        size: 1024
+      })
+    ).toThrow("File name is required.");
+  });
+});
+
+describe("parseUploadName", () => {
+  it("validates explicit upload names", () => {
+    expect(parseUploadName(" Quarterly report ", "fallback.pdf")).toBe("Quarterly report");
+  });
+
+  it("validates fallback file names", () => {
+    expect(() => parseUploadName(null, "x".repeat(MAX_PIPELINE_NAME_LENGTH + 1))).toThrow(
+      "Document name must be 50 characters or fewer."
+    );
+  });
+});
+
+describe("parseUploadDocumentTypeHint", () => {
+  it("maps AUTO to UNKNOWN for server persistence", () => {
+    expect(parseUploadDocumentTypeHint("AUTO")).toBe("UNKNOWN");
+  });
+
+  it("accepts supported document type hints", () => {
+    expect(parseUploadDocumentTypeHint("INVOICE")).toBe("INVOICE");
+  });
+
+  it("rejects unsupported document type hints", () => {
+    expect(() => parseUploadDocumentTypeHint("UNKNOWN")).toThrow("Unsupported document type.");
+  });
+});
+
+describe("validateUploadDescription", () => {
+  it("returns trimmed bounded descriptions for persistence", () => {
+    expect(validateUploadDescription(null)).toBeNull();
+    expect(validateUploadDescription(" Customer agreement ")).toBe("Customer agreement");
+    expect(validateUploadDescription("x".repeat(MAX_PIPELINE_DESCRIPTION_LENGTH))).toBe("x".repeat(MAX_PIPELINE_DESCRIPTION_LENGTH));
+  });
+
+  it("rejects overlong descriptions", () => {
+    expect(() => validateUploadDescription("x".repeat(MAX_PIPELINE_DESCRIPTION_LENGTH + 1))).toThrow(
+      "Description must be 500 characters or fewer."
+    );
   });
 });
 
@@ -67,7 +132,7 @@ describe("validateUploadFormBeforeSubmit", () => {
       })
     ).toEqual({
       file: "A document file is required.",
-      name: "Name is required.",
+      name: "Document name is required.",
       documentType: "Choose a valid document type.",
       description: `Description must be ${MAX_PIPELINE_DESCRIPTION_LENGTH} characters or fewer.`
     });

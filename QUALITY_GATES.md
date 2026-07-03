@@ -11,6 +11,7 @@ This project treats quality as a product feature. The goal is to avoid AI-genera
 - No sensitive logs.
 - No duplicated business rules across routes and components.
 - No feature page without loading, empty, success, and error states.
+- No experimental framework or runtime flags in production config.
 
 ## Required Commands
 
@@ -38,6 +39,19 @@ The AI system must be evaluated for:
 - Hallucination and refusal behavior.
 - Citation support once retrieval is added.
 - Artifact format compliance.
+
+## Performance Acceptance
+
+`npm run evals` includes a deterministic performance acceptance gate for project checklist runs with 1, 7, and 13 documents. The gate uses safe mocked workflow phase timings only; it must not call real providers.
+
+The JSON output includes:
+
+- `gates.performance` - pass/fail status for the performance gate.
+- `performance.thresholds` - fixed, per-document, and p95 limits for queue wait, retrieval, model, persistence, and total runtime.
+- `performance.scenarios` - before/after phase timing comparisons for each document count.
+- `performance.summary` - worst-case runtime, model p95, and total runtime improvement.
+
+The performance gate fails when the after timing is slower than the before timing, exceeds a total threshold, or exceeds a p95 threshold.
 
 ## Review Checklist
 

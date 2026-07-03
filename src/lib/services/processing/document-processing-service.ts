@@ -1,25 +1,130 @@
-import { getPrisma } from "@/lib/server/prisma";
 import { AppError } from "@/lib/api-error";
+import type { DocumentProcessingStageType, DocumentType } from "@prisma/client";
 import { recordAuditEvent } from "@/lib/services/audit-service";
 import {
-  getOwnedDocument,
-  markDocumentExtracted,
-  markDocumentFailed,
-  markDocumentProcessing
+  claimDocumentForProcessing,
+  completeDocumentProcessingPhaseTiming,
+  completeDocumentProcessingStage,
+  getDocumentMetadataExtractionRun,
+  getCurrentProcessingRunDocument,
+  DOCUMENT_PROCESSING_RECOVERY_DEFAULT_BATCH_SIZE,
+  failDocumentProcessingStage,
+  failDocumentProcessingPhaseTiming,
+  heartbeatDocumentProcessingStage,
+  initializeDocumentProcessingStages,
+  listRecoverableDocumentProcessingRuns,
+  markProcessingRunExtracted,
+  markProcessingRunFailed,
+  saveDocumentMetadataExtraction,
+  saveDocumentMetadataExtractionDocumentType,
+  saveDocumentProcessingText,
+  skipDocumentProcessingStage,
+  startDocumentProcessingPhaseTiming,
+  startDocumentProcessingStage
 } from "@/lib/services/document-service";
 import { extractRawText } from "@/lib/services/ocr-service";
-import { extractStructuredFields } from "@/lib/services/extraction-service";
-import { logServerError } from "@/lib/server/logger";
+import { detectDocumentTypeFromText, extractStructuredFieldsForDocumentType } from "@/lib/services/extraction-service";
+import { prepareDocumentChunks, replaceDocumentChunks } from "@/lib/services/chunking-service";
+import { indexDocumentChunks } from "@/lib/services/rag-service";
+import {
+  DOCUMENT_EMBEDDING_QUEUE_FAILURE_REASON,
+  enqueueDocumentEmbeddingIndexing
+} from "@/lib/services/processing/document-embedding-queue-service";
+import {
+  DOCUMENT_METADATA_EXTRACTION_QUEUE_FAILURE_REASON,
+  enqueueDocumentMetadataExtraction
+} from "@/lib/services/processing/document-metadata-extraction-queue-service";
+import { isTransientDatabaseError } from "@/lib/server/database-errors";
+import { logServerError, logServerInfo, type LogContext } from "@/lib/server/logger";
 
 export type ProcessDocumentInput = {
   documentId: string;
   userId: string;
+  processingRunId?: string;
 };
 
 export type ProcessDocumentResult = {
   documentId: string;
-  status: "EXTRACTED" | "FAILED";
+  status: "EXTRACTED" | "FAILED" | "PROCESSING" | "SKIPPED";
 };
+
+export type ContinueDocumentEmbeddingIndexingInput = {
+  documentId: string;
+  userId: string;
+  processingRunId: string;
+};
+
+export type ContinueDocumentEmbeddingIndexingResult = {
+  documentId: string;
+  status: "EXTRACTED" | "FAILED" | "SKIPPED";
+};
+
+export type ContinueDocumentMetadataExtractionInput = {
+  documentId: string;
+  userId: string;
+  processingRunId: string;
+};
+
+export type ContinueDocumentMetadataExtractionResult = {
+  documentId: string;
+  status: "EXTRACTED" | "PROCESSING" | "SKIPPED";
+};
+
+export type RecoverDocumentProcessingRunsResult = {
+  scanned: number;
+  processed: number;
+  processing: number;
+  extracted: number;
+  failed: number;
+  skipped: number;
+  deferred: number;
+};
+
+type ProcessingStage = Exclude<DocumentProcessingStageType, "QUEUED">;
+
+type ProcessingStageConfig = {
+  label: string;
+  timeoutMs: number;
+};
+
+const PROCESSING_STAGE_CONFIG = {
+  TEXT_EXTRACTION: {
+    label: "Text extraction",
+    timeoutMs: 120_000
+  },
+  CHUNKING: {
+    label: "Document chunking",
+    timeoutMs: 30_000
+  },
+  METADATA_EXTRACTION: {
+    label: "Structured extraction",
+    timeoutMs: 60_000
+  },
+  EMBEDDING_INDEXING: {
+    label: "Embedding indexing",
+    timeoutMs: 600_000
+  },
+  READY_FOR_CHECKLIST: {
+    label: "Processing completion",
+    timeoutMs: 30_000
+  }
+} as const satisfies Record<ProcessingStage, ProcessingStageConfig>;
+
+const RECOVERY_STAGE_ORDER = [
+  "QUEUED",
+  "TEXT_EXTRACTION",
+  "CHUNKING",
+  "EMBEDDING_INDEXING",
+  "READY_FOR_CHECKLIST",
+  "METADATA_EXTRACTION"
+] as const satisfies readonly DocumentProcessingStageType[];
+
+type RecoverableDocumentStage = {
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+};
+
+type ProcessingStageMetrics = NonNullable<Parameters<typeof completeDocumentProcessingStage>[0]["metrics"]>;
 
 function getFailureReason(error: unknown): string {
   if (error instanceof AppError && error.message.trim().length > 0) {
@@ -29,58 +134,827 @@ function getFailureReason(error: unknown): string {
   return "Document processing failed. Please try again.";
 }
 
-export async function processDocument(input: ProcessDocumentInput): Promise<ProcessDocumentResult> {
-  try {
-    const prisma = getPrisma();
+function recoveryStageOrder(stage: DocumentProcessingStageType): number {
+  return RECOVERY_STAGE_ORDER.indexOf(stage);
+}
 
-    const document = await getOwnedDocument(input.documentId, input.userId);
-    await markDocumentProcessing(document.id);
+function isIncompleteRecoveryStageStatus(status: string): boolean {
+  return status !== "COMPLETED" && status !== "SKIPPED";
+}
+
+function getLatestReadyProcessingRunId(
+  document: Pick<Awaited<ReturnType<typeof listRecoverableDocumentProcessingRuns>>[number], "processingStages">
+): string | null {
+  return document.processingStages
+    .filter((stage) => stage.stage === "READY_FOR_CHECKLIST" && stage.status === "COMPLETED")
+    .sort((first, second) => second.updatedAt.getTime() - first.updatedAt.getTime())[0]?.processingRunId ?? null;
+}
+
+function getRecoverableDocumentStage(
+  document: Pick<Awaited<ReturnType<typeof listRecoverableDocumentProcessingRuns>>[number], "processingRunId" | "processingStages" | "status">
+): RecoverableDocumentStage | null {
+  const recoveryProcessingRunId = document.status === "EXTRACTED"
+    ? getLatestReadyProcessingRunId(document)
+    : document.processingRunId;
+
+  if (!recoveryProcessingRunId) {
+    return null;
+  }
+
+  const processingRunStages = document.processingStages.filter((stage) => stage.processingRunId === recoveryProcessingRunId);
+  const runningStage = processingRunStages.find((stage) => stage.status === "RUNNING");
+  if (runningStage) {
+    return {
+      processingRunId: runningStage.processingRunId,
+      stage: runningStage.stage
+    };
+  }
+
+  const incompleteStage = [...processingRunStages]
+    .sort((first, second) => recoveryStageOrder(first.stage) - recoveryStageOrder(second.stage))
+    .find((stage) => isIncompleteRecoveryStageStatus(stage.status));
+
+  return incompleteStage
+    ? {
+        processingRunId: incompleteStage.processingRunId,
+        stage: incompleteStage.stage
+      }
+    : null;
+}
+
+function createStageTimeoutError(stage: ProcessingStage): AppError {
+  const config = PROCESSING_STAGE_CONFIG[stage];
+  return new AppError(`${config.label} timed out. Please retry document processing.`, "PROCESSING_FAILED", 504, {
+    stage
+  });
+}
+
+function getSafeProviderErrorCode(error: unknown): string | null {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return null;
+  }
+
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : null;
+}
+
+function getSafeDatabaseErrorCode(error: unknown): string | null {
+  return getSafeProviderErrorCode(error);
+}
+
+function createStageFailureError(stage: ProcessingStage, error: unknown): AppError {
+  const config = PROCESSING_STAGE_CONFIG[stage];
+
+  if (stage === "CHUNKING" && getSafeProviderErrorCode(error) === "P2028") {
+    return new AppError("Document chunking could not save generated passages before the database transaction timed out. Please retry document processing.", "PROCESSING_FAILED", 500, {
+      stage,
+      failureCode: "P2028"
+    });
+  }
+
+  return new AppError(`${config.label} failed. Please retry document processing.`, "PROCESSING_FAILED", 500, {
+    stage
+  });
+}
+
+function stageFailureLogContext(error: unknown): LogContext {
+  const failureCode = getSafeProviderErrorCode(error);
+  return failureCode ? { failureCode } : {};
+}
+
+function getWorkerStartDelayMs(queueStartedAt: Date | null, workerClaimedAt: Date): number | undefined {
+  if (!queueStartedAt) {
+    return undefined;
+  }
+
+  return Math.max(workerClaimedAt.getTime() - queueStartedAt.getTime(), 0);
+}
+
+function documentProcessingPhaseTimingDedupeKey(input: {
+  documentId: string;
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+}): string {
+  return ["document-processing", input.documentId, input.processingRunId, input.stage].join(":");
+}
+
+function documentProcessingPhaseTimingLogContext(input: {
+  documentId: string;
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+}): LogContext {
+  return {
+    documentId: input.documentId,
+    processingRunId: input.processingRunId,
+    stage: input.stage
+  };
+}
+
+function toDocumentProcessingPhaseTelemetry(metrics: ProcessingStageMetrics | undefined): {
+  durationMs?: number;
+  inputCount?: number;
+  outputCount?: number;
+  documentCount: number;
+  provider?: string | null;
+} {
+  const chunkCount = metrics?.chunkCount;
+  const indexedChunkCount = metrics?.indexedChunkCount;
+  const pageCount = metrics?.pageCount;
+
+  return {
+    durationMs: metrics?.durationMs,
+    inputCount: chunkCount,
+    outputCount: indexedChunkCount ?? chunkCount ?? pageCount,
+    documentCount: 1,
+    provider: metrics?.provider ?? null
+  };
+}
+
+async function recordStartedDocumentProcessingPhaseTiming(input: {
+  userId: string;
+  documentId: string;
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+  startedAt: Date;
+}): Promise<string | null> {
+  const dedupeKey = documentProcessingPhaseTimingDedupeKey(input);
+
+  try {
+    const timing = await startDocumentProcessingPhaseTiming({
+      userId: input.userId,
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      stage: input.stage,
+      startedAt: input.startedAt,
+      dedupeKey,
+      documentCount: 1
+    });
+
+    return timing.id;
+  } catch (error) {
+    logServerError("Document processing phase timing start failed.", error, documentProcessingPhaseTimingLogContext(input));
+    return null;
+  }
+}
+
+async function recordCompletedDocumentProcessingPhaseTiming(input: {
+  id?: string | null;
+  userId: string;
+  documentId: string;
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+  startedAt?: Date;
+  now?: Date;
+  metrics?: ProcessingStageMetrics;
+}): Promise<void> {
+  const dedupeKey = documentProcessingPhaseTimingDedupeKey(input);
+
+  try {
+    await completeDocumentProcessingPhaseTiming({
+      id: input.id ?? undefined,
+      userId: input.userId,
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      stage: input.stage,
+      startedAt: input.startedAt,
+      now: input.now,
+      dedupeKey,
+      ...toDocumentProcessingPhaseTelemetry(input.metrics)
+    });
+  } catch (error) {
+    logServerError("Document processing phase timing completion failed.", error, documentProcessingPhaseTimingLogContext(input));
+  }
+}
+
+async function recordFailedDocumentProcessingPhaseTiming(input: {
+  id?: string | null;
+  userId: string;
+  documentId: string;
+  processingRunId: string;
+  stage: DocumentProcessingStageType;
+  startedAt?: Date;
+  now?: Date;
+  metrics?: ProcessingStageMetrics;
+  error: unknown;
+  errorCode?: string | null;
+}): Promise<void> {
+  const dedupeKey = documentProcessingPhaseTimingDedupeKey(input);
+
+  try {
+    await failDocumentProcessingPhaseTiming({
+      id: input.id ?? undefined,
+      userId: input.userId,
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      stage: input.stage,
+      startedAt: input.startedAt,
+      now: input.now,
+      dedupeKey,
+      error: input.error,
+      errorCode: input.errorCode,
+      ...toDocumentProcessingPhaseTelemetry(input.metrics)
+    });
+  } catch (error) {
+    logServerError("Document processing phase timing failure persistence failed.", error, documentProcessingPhaseTimingLogContext(input));
+  }
+}
+
+async function runProcessingStage<T>(input: {
+  userId: string;
+  stage: ProcessingStage;
+  documentId: string;
+  processingRunId?: string;
+  action: () => Promise<T> | T;
+  resultContext?: (result: T) => LogContext;
+  metricsContext?: (result: T) => Parameters<typeof completeDocumentProcessingStage>[0]["metrics"];
+  completeWhen?: (result: T) => boolean;
+}): Promise<T> {
+  const config = PROCESSING_STAGE_CONFIG[input.stage];
+  const startedAt = Date.now();
+  const startedAtDate = new Date(startedAt);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let didTimeout = false;
+  const processingRunId = input.processingRunId;
+  let phaseTimingId: string | null = null;
+
+  logServerInfo("Document processing stage started.", {
+    documentId: input.documentId,
+    stage: input.stage,
+    timeoutMs: config.timeoutMs
+  });
+
+  if (processingRunId) {
+    await startDocumentProcessingStage({
+      documentId: input.documentId,
+      processingRunId,
+      stage: input.stage
+    });
+    phaseTimingId = await recordStartedDocumentProcessingPhaseTiming({
+      userId: input.userId,
+      documentId: input.documentId,
+      processingRunId,
+      stage: input.stage,
+      startedAt: startedAtDate
+    });
+  }
+
+  const operation = Promise.resolve().then(input.action);
+  operation.catch(() => undefined);
+
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      didTimeout = true;
+      reject(createStageTimeoutError(input.stage));
+    }, config.timeoutMs);
+  });
+
+  try {
+    const result = await Promise.race([operation, timeout]);
+    const durationMs = Date.now() - startedAt;
+    const metrics = {
+      ...input.metricsContext?.(result),
+      durationMs
+    };
+    if (processingRunId) {
+      const shouldComplete = input.completeWhen?.(result) ?? true;
+      const stageTransition = shouldComplete ? completeDocumentProcessingStage : skipDocumentProcessingStage;
+      await stageTransition({
+        documentId: input.documentId,
+        processingRunId,
+        stage: input.stage,
+        metrics
+      });
+      await recordCompletedDocumentProcessingPhaseTiming({
+        id: phaseTimingId,
+        userId: input.userId,
+        documentId: input.documentId,
+        processingRunId,
+        stage: input.stage,
+        startedAt: startedAtDate,
+        metrics
+      });
+    }
+    logServerInfo("Document processing stage completed.", {
+      documentId: input.documentId,
+      stage: input.stage,
+      durationMs,
+      ...input.resultContext?.(result)
+    });
+    return result;
+  } catch (error) {
+    const stageError = error instanceof AppError ? error : createStageFailureError(input.stage, error);
+    const durationMs = Date.now() - startedAt;
+    if (processingRunId) {
+      const metrics = {
+        durationMs
+      };
+      await failDocumentProcessingStage({
+        documentId: input.documentId,
+        processingRunId,
+        stage: input.stage,
+        failureReason: stageError.message,
+        metrics
+      });
+      await recordFailedDocumentProcessingPhaseTiming({
+        id: phaseTimingId,
+        userId: input.userId,
+        documentId: input.documentId,
+        processingRunId,
+        stage: input.stage,
+        startedAt: startedAtDate,
+        metrics,
+        error: stageError,
+        errorCode: getSafeProviderErrorCode(stageError)
+      });
+    }
+    logServerError(
+      didTimeout ? "Document processing stage timed out." : "Document processing stage failed.",
+      stageError,
+      {
+        documentId: input.documentId,
+        stage: input.stage,
+        durationMs,
+        ...stageFailureLogContext(error)
+      }
+    );
+    throw stageError;
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+async function failProcessingRunFromError(input: {
+  documentId: string;
+  userId: string;
+  processingRunId: string;
+  error: unknown;
+}): Promise<ProcessDocumentResult> {
+  const failureReason = getFailureReason(input.error);
+  logServerError("Document processing failed.", input.error, {
+    documentId: input.documentId,
+    processingRunId: input.processingRunId
+  });
+  try {
+    const failedDocument = await markProcessingRunFailed({
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      failureReason
+    });
+
+    if (!failedDocument) {
+      return {
+        documentId: input.documentId,
+        status: "SKIPPED"
+      };
+    }
+  } catch (statusError) {
+    logServerError("Could not mark failed document.", statusError, { documentId: input.documentId });
+  }
+  await recordAuditEvent({
+    userId: input.userId,
+    documentId: input.documentId,
+    action: "EXTRACTION_FAILED",
+    metadata: {
+      reason: failureReason
+    }
+  });
+
+  return {
+    documentId: input.documentId,
+    status: "FAILED"
+  };
+}
+
+async function runOptionalMetadataExtraction(input: {
+  documentId: string;
+  userId: string;
+  processingRunId: string;
+  rawText: string | null;
+  documentTypeHint: DocumentType;
+}): Promise<void> {
+  try {
+    await runProcessingStage({
+      userId: input.userId,
+      stage: "METADATA_EXTRACTION",
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      action: async () => {
+        if (input.rawText === null) {
+          throw new AppError("Structured extraction requires extracted text. Please retry document processing.", "PROCESSING_FAILED", 500);
+        }
+
+        const detectedDocumentType = await detectDocumentTypeFromText({
+          rawText: input.rawText,
+          documentTypeHint: input.documentTypeHint
+        });
+
+        const savedTypeDocument = await saveDocumentMetadataExtractionDocumentType({
+          documentId: input.documentId,
+          userId: input.userId,
+          processingRunId: input.processingRunId,
+          documentType: detectedDocumentType
+        });
+
+        if (!savedTypeDocument) {
+          throw new AppError("Processing run is no longer current.", "CONFLICT", 409);
+        }
+
+        const structuredExtraction = await extractStructuredFieldsForDocumentType({
+          rawText: input.rawText,
+          documentType: detectedDocumentType,
+          documentTypeHint: input.documentTypeHint
+        });
+
+        const savedExtractionDocument = await saveDocumentMetadataExtraction({
+          documentId: input.documentId,
+          userId: input.userId,
+          processingRunId: input.processingRunId,
+          documentType: detectedDocumentType,
+          extraction: {
+            fields: structuredExtraction.fields,
+            confidence: structuredExtraction.confidence
+          }
+        });
+
+        if (!savedExtractionDocument) {
+          throw new AppError("Processing run is no longer current.", "CONFLICT", 409);
+        }
+
+        return structuredExtraction;
+      },
+      resultContext: (result) => ({
+        documentType: result.documentType,
+        confidence: result.confidence
+      })
+    });
+  } catch (metadataError) {
+    logServerError("Optional structured extraction failed.", metadataError, {
+      documentId: input.documentId,
+      processingRunId: input.processingRunId
+    });
+  }
+}
+
+export async function processDocument(input: ProcessDocumentInput): Promise<ProcessDocumentResult> {
+  const claim = await claimDocumentForProcessing(input);
+
+  if (!claim) {
+    return {
+      documentId: input.documentId,
+      status: "SKIPPED"
+    };
+  }
+
+  const { document, processingRunId, previousStatus } = claim;
+
+  try {
     await recordAuditEvent({
       userId: input.userId,
       documentId: document.id,
       action: "EXTRACTION_STARTED",
       metadata: {
-        previousStatus: document.status
+        previousStatus,
+        processingRunId
       }
     });
 
-    const ocrResult = await extractRawText({
-      storagePath: document.storagePath,
-      mimeType: document.mimeType
-    });
-
-    const extraction = await extractStructuredFields(ocrResult.rawText);
-    const documentType = document.documentType === "UNKNOWN" ? extraction.documentType : document.documentType;
-
-    await prisma.extraction.upsert({
-      where: { documentId: document.id },
-      update: {
-        type: documentType,
-        fields: extraction.fields,
-        confidence: extraction.confidence
-      },
-      create: {
-        documentId: document.id,
-        type: documentType,
-        fields: extraction.fields,
-        confidence: extraction.confidence
-      }
-    });
-
-    await markDocumentExtracted({
+    await initializeDocumentProcessingStages({
       documentId: document.id,
-      rawText: ocrResult.rawText,
-      documentType,
-      pageCount: ocrResult.pageCount
+      processingRunId
     });
+
+    const workerStartDelayMs = getWorkerStartDelayMs(claim.queueStartedAt, claim.workerClaimedAt);
+    await completeDocumentProcessingStage({
+      documentId: document.id,
+      processingRunId,
+      stage: "QUEUED",
+      metrics: {
+        ...(workerStartDelayMs !== undefined ? {
+          durationMs: workerStartDelayMs,
+          queueWaitMs: workerStartDelayMs,
+          workerStartDelayMs
+        } : {})
+      }
+    });
+    await recordCompletedDocumentProcessingPhaseTiming({
+      userId: input.userId,
+      documentId: document.id,
+      processingRunId,
+      stage: "QUEUED",
+      startedAt: claim.queueStartedAt ?? undefined,
+      now: claim.workerClaimedAt,
+      metrics: {
+        ...(workerStartDelayMs !== undefined ? {
+          durationMs: workerStartDelayMs,
+          queueWaitMs: workerStartDelayMs,
+          workerStartDelayMs
+        } : {})
+      }
+    });
+
+    const ocrResult = await runProcessingStage({
+      userId: input.userId,
+      stage: "TEXT_EXTRACTION",
+      documentId: document.id,
+      processingRunId,
+      action: () => extractRawText({
+        storagePath: document.storagePath,
+        mimeType: document.mimeType
+      }),
+      metricsContext: (result) => ({
+        provider: result.ocrProvider,
+        pageCount: result.pageCount ?? undefined
+      }),
+      resultContext: (result) => ({
+        ocrProvider: result.ocrProvider,
+        pageCount: result.pageCount,
+        rawTextCharacters: result.rawText.length,
+        confidence: result.confidence
+      })
+    });
+
+    const chunks = await runProcessingStage({
+      userId: input.userId,
+      stage: "CHUNKING",
+      documentId: document.id,
+      processingRunId,
+      action: async () => {
+        const preparedChunks = prepareDocumentChunks({
+          rawText: ocrResult.rawText,
+          pageCount: ocrResult.pageCount
+        });
+        const savedTextDocument = await saveDocumentProcessingText({
+          documentId: document.id,
+          processingRunId,
+          rawText: ocrResult.rawText,
+          pageCount: ocrResult.pageCount,
+          expectedChunkCount: preparedChunks.length,
+          replaceChunks: async (tx) => {
+            await replaceDocumentChunks(tx, {
+              documentId: document.id,
+              chunks: preparedChunks
+            });
+          }
+        });
+
+        if (!savedTextDocument) {
+          throw new AppError("Processing run is no longer current.", "CONFLICT", 409);
+        }
+
+        return preparedChunks;
+      },
+      metricsContext: (result) => ({
+        chunkCount: result.length,
+        pageCount: ocrResult.pageCount ?? undefined
+      }),
+      resultContext: (result) => ({
+        rawTextCharacters: ocrResult.rawText.length,
+        pageCount: ocrResult.pageCount,
+        chunkCount: result.length
+      })
+    });
+
+    if (chunks.length === 0) {
+      logServerInfo("Document chunking completed with no chunks.", {
+        documentId: document.id,
+        processingRunId
+      });
+    }
+
+    try {
+      await enqueueDocumentEmbeddingIndexing({
+        documentId: document.id,
+        userId: input.userId,
+        processingRunId
+      });
+    } catch (queueError) {
+      const stageError = new AppError(DOCUMENT_EMBEDDING_QUEUE_FAILURE_REASON, "PROCESSING_FAILED", 502);
+      const failedAt = new Date();
+      const metrics = {
+        chunkCount: chunks.length,
+        indexedChunkCount: 0,
+        durationMs: 0
+      };
+      logServerError("Document embedding indexing queue unavailable.", queueError, {
+        documentId: document.id,
+        processingRunId
+      });
+      await failDocumentProcessingStage({
+        documentId: document.id,
+        processingRunId,
+        stage: "EMBEDDING_INDEXING",
+        failureReason: stageError.message,
+        metrics
+      });
+      await recordFailedDocumentProcessingPhaseTiming({
+        userId: input.userId,
+        documentId: document.id,
+        processingRunId,
+        stage: "EMBEDDING_INDEXING",
+        startedAt: failedAt,
+        now: failedAt,
+        metrics,
+        error: stageError,
+        errorCode: stageError.code
+      });
+      throw stageError;
+    }
+
+    let metadataQueued = false;
+    try {
+      await enqueueDocumentMetadataExtraction({
+        documentId: document.id,
+        userId: input.userId,
+        processingRunId
+      });
+      metadataQueued = true;
+    } catch (metadataQueueError) {
+      const stageError = new AppError(DOCUMENT_METADATA_EXTRACTION_QUEUE_FAILURE_REASON, "PROCESSING_FAILED", 502);
+      const failedAt = new Date();
+      const metrics = {
+        chunkCount: chunks.length,
+        durationMs: 0
+      };
+      logServerError("Optional metadata extraction queue unavailable.", metadataQueueError, {
+        documentId: document.id,
+        processingRunId
+      });
+
+      try {
+        await failDocumentProcessingStage({
+          documentId: document.id,
+          processingRunId,
+          stage: "METADATA_EXTRACTION",
+          failureReason: stageError.message,
+          metrics
+        });
+        await recordFailedDocumentProcessingPhaseTiming({
+          userId: input.userId,
+          documentId: document.id,
+          processingRunId,
+          stage: "METADATA_EXTRACTION",
+          startedAt: failedAt,
+          now: failedAt,
+          metrics,
+          error: stageError,
+          errorCode: stageError.code
+        });
+      } catch (stagePersistenceError) {
+        logServerError("Could not mark optional metadata extraction queue failure.", stagePersistenceError, {
+          documentId: document.id,
+          processingRunId
+        });
+      }
+    }
+
+    logServerInfo("Document processing queued embedding indexing.", {
+      documentId: document.id,
+      processingRunId,
+      chunkCount: chunks.length,
+      metadataQueued
+    });
+
+    return {
+      documentId: document.id,
+      status: "PROCESSING"
+    };
+  } catch (error) {
+    return failProcessingRunFromError({
+      documentId: input.documentId,
+      userId: input.userId,
+      processingRunId,
+      error
+    });
+  }
+}
+
+export async function continueDocumentMetadataExtraction(
+  input: ContinueDocumentMetadataExtractionInput
+): Promise<ContinueDocumentMetadataExtractionResult> {
+  const document = await getDocumentMetadataExtractionRun(input);
+
+  if (!document) {
+    return {
+      documentId: input.documentId,
+      status: "SKIPPED"
+    };
+  }
+
+  await runOptionalMetadataExtraction({
+    documentId: document.id,
+    userId: input.userId,
+    processingRunId: input.processingRunId,
+    rawText: document.rawText,
+    documentTypeHint: document.documentType
+  });
+
+  return {
+    documentId: document.id,
+    status: document.status === "EXTRACTED" ? "EXTRACTED" : "PROCESSING"
+  };
+}
+
+export async function continueDocumentEmbeddingIndexing(
+  input: ContinueDocumentEmbeddingIndexingInput
+): Promise<ContinueDocumentEmbeddingIndexingResult> {
+  const document = await getCurrentProcessingRunDocument(input);
+
+  if (!document) {
+    return {
+      documentId: input.documentId,
+      status: "SKIPPED"
+    };
+  }
+
+  try {
+    const indexingResult = await runProcessingStage({
+      userId: input.userId,
+      stage: "EMBEDDING_INDEXING",
+      documentId: document.id,
+      processingRunId: input.processingRunId,
+      action: async () => {
+        const result = await indexDocumentChunks({
+          documentId: document.id,
+          onBatchIndexed: async (progress) => {
+            const touched = await heartbeatDocumentProcessingStage({
+              documentId: document.id,
+              processingRunId: input.processingRunId,
+              stage: "EMBEDDING_INDEXING",
+              metrics: {
+                provider: progress.provider,
+                chunkCount: progress.totalChunkCount,
+                indexedChunkCount: progress.indexedChunkCount
+              }
+            });
+
+            if (!touched) {
+              throw new AppError("Processing run is no longer current.", "CONFLICT", 409);
+            }
+          }
+        });
+
+        if (result.remainingUnembeddedChunkCount !== 0) {
+          throw new AppError("Embedding indexing failed. Please retry document processing.", "PROCESSING_FAILED", 502, {
+            expectedChunkCount: result.totalChunkCount,
+            indexedChunkCount: result.indexedChunkCount,
+            remainingUnembeddedChunkCount: result.remainingUnembeddedChunkCount
+          });
+        }
+
+        return result;
+      },
+      metricsContext: (result) => ({
+        provider: result.provider,
+        chunkCount: result.totalChunkCount,
+        indexedChunkCount: result.indexedChunkCount
+      }),
+      resultContext: (result) => ({
+        indexedChunkCount: result.indexedChunkCount,
+        expectedChunkCount: result.totalChunkCount,
+        newlyIndexedChunkCount: result.newlyIndexedChunkCount
+      })
+    });
+
+    const extractedDocument = await runProcessingStage({
+      userId: input.userId,
+      stage: "READY_FOR_CHECKLIST",
+      documentId: document.id,
+      processingRunId: input.processingRunId,
+      action: () => markProcessingRunExtracted({
+        documentId: document.id,
+        processingRunId: input.processingRunId
+      }),
+      completeWhen: (result) => result !== null,
+      resultContext: (result) => ({
+        status: result?.status ?? "SKIPPED"
+      })
+    });
+
+    if (!extractedDocument) {
+      logServerError("Document processing completion skipped for stale run.", new Error("Processing run is no longer current."), {
+        documentId: document.id,
+        processingRunId: input.processingRunId
+      });
+
+      return {
+        documentId: document.id,
+        status: "SKIPPED"
+      };
+    }
+
     await recordAuditEvent({
       userId: input.userId,
       documentId: document.id,
       action: "EXTRACTION_COMPLETED",
       metadata: {
-        documentType,
-        confidence: extraction.confidence,
-        pageCount: ocrResult.pageCount
+        documentType: document.documentType,
+        confidence: document.extraction?.confidence ?? null,
+        pageCount: document.pageCount,
+        chunkCount: indexingResult.totalChunkCount,
+        embeddedChunkCount: indexingResult.indexedChunkCount,
+        structuredExtractionStatus: document.extraction ? "COMPLETED" : "PENDING"
       }
     });
 
@@ -89,25 +963,113 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
       status: "EXTRACTED"
     };
   } catch (error) {
-    const failureReason = getFailureReason(error);
-    logServerError("Document processing failed.", error, { documentId: input.documentId });
-    try {
-      await markDocumentFailed(input.documentId, failureReason);
-    } catch (statusError) {
-      logServerError("Could not mark failed document.", statusError, { documentId: input.documentId });
-    }
-    await recordAuditEvent({
-      userId: input.userId,
+    const result = await failProcessingRunFromError({
       documentId: input.documentId,
-      action: "EXTRACTION_FAILED",
-      metadata: {
-        reason: failureReason
-      }
+      userId: input.userId,
+      processingRunId: input.processingRunId,
+      error
     });
 
     return {
-      documentId: input.documentId,
-      status: "FAILED"
+      documentId: result.documentId,
+      status: result.status === "PROCESSING" ? "FAILED" : result.status
     };
   }
+}
+
+export async function recoverDocumentProcessingRuns(
+  batchSize = DOCUMENT_PROCESSING_RECOVERY_DEFAULT_BATCH_SIZE
+): Promise<RecoverDocumentProcessingRunsResult> {
+  let candidates: Awaited<ReturnType<typeof listRecoverableDocumentProcessingRuns>>;
+  try {
+    candidates = await listRecoverableDocumentProcessingRuns(batchSize);
+  } catch (error) {
+    if (!isTransientDatabaseError(error)) {
+      throw error;
+    }
+
+    logServerInfo("Document processing recovery deferred because the database is busy.", {
+      phase: "scan",
+      failureCode: getSafeDatabaseErrorCode(error)
+    });
+
+    return {
+      scanned: 0,
+      processed: 0,
+      processing: 0,
+      extracted: 0,
+      failed: 0,
+      skipped: 0,
+      deferred: 0
+    };
+  }
+  const result: RecoverDocumentProcessingRunsResult = {
+    scanned: candidates.length,
+    processed: 0,
+    processing: 0,
+    extracted: 0,
+    failed: 0,
+    skipped: 0,
+    deferred: 0
+  };
+
+  for (const [index, candidate] of candidates.entries()) {
+    const recoveryStage = getRecoverableDocumentStage(candidate);
+    let outcome:
+      | ContinueDocumentEmbeddingIndexingResult
+      | ContinueDocumentMetadataExtractionResult
+      | ProcessDocumentResult;
+
+    try {
+      if (recoveryStage?.stage === "METADATA_EXTRACTION") {
+        outcome = await continueDocumentMetadataExtraction({
+          documentId: candidate.id,
+          userId: candidate.userId,
+          processingRunId: recoveryStage.processingRunId
+        });
+      } else if (
+        candidate.status === "PROCESSING" &&
+        recoveryStage &&
+        (recoveryStage.stage === "EMBEDDING_INDEXING" || recoveryStage.stage === "READY_FOR_CHECKLIST")
+      ) {
+        outcome = await continueDocumentEmbeddingIndexing({
+          documentId: candidate.id,
+          userId: candidate.userId,
+          processingRunId: recoveryStage.processingRunId
+        });
+      } else {
+        outcome = await processDocument({
+          documentId: candidate.id,
+          userId: candidate.userId
+        });
+      }
+    } catch (error) {
+      if (!isTransientDatabaseError(error)) {
+        throw error;
+      }
+
+      const deferredCount = candidates.length - index;
+      result.deferred += deferredCount;
+      logServerInfo("Document processing recovery backed off because the database is busy.", {
+        documentId: candidate.id,
+        phase: "process",
+        deferredCount,
+        failureCode: getSafeDatabaseErrorCode(error)
+      });
+      break;
+    }
+
+    result.processed += 1;
+    if (outcome.status === "EXTRACTED") {
+      result.extracted += 1;
+    } else if (outcome.status === "FAILED") {
+      result.failed += 1;
+    } else if (outcome.status === "PROCESSING") {
+      result.processing += 1;
+    } else {
+      result.skipped += 1;
+    }
+  }
+
+  return result;
 }

@@ -1,0 +1,102 @@
+{
+  "corpus": "phase1-readiness-stress-pack",
+  "version": 1,
+  "safety": {
+    "source": "Synthetic local generation only",
+    "manifest": "safety-manifest.json",
+    "noMacros": true,
+    "noEmbeddedBinaries": true,
+    "noExternalRelationships": true,
+    "noPdfActiveContent": true
+  },
+  "categories": [
+    {
+      "id": 1,
+      "name": "Clean contract",
+      "files": [
+        "pdf/01-clean-services-agreement.pdf",
+        "docx/01-clean-services-agreement.docx"
+      ],
+      "purpose": "Prove happy-path extraction, checklist answers, citations, and findings."
+    },
+    {
+      "id": 2,
+      "name": "Complex contract",
+      "files": [
+        "pdf/04-complex-credit-agreement.pdf",
+        "docx/04-complex-credit-agreement.docx"
+      ],
+      "purpose": "Test retrieval depth, clause reasoning, definitions, schedules, cross-references, and citation accuracy."
+    },
+    {
+      "id": 3,
+      "name": "Missing-clause contract",
+      "files": [
+        "pdf/05-missing-clause-contract.pdf",
+        "docx/05-missing-clause-contract.docx"
+      ],
+      "purpose": "Prove the system can say not found without hallucinating unsupported clauses."
+    },
+    {
+      "id": 4,
+      "name": "Risky edge-case contract",
+      "files": [
+        "pdf/01-credit-agreement-high-risk.pdf",
+        "docx/01-credit-agreement-high-risk.docx"
+      ],
+      "purpose": "Prove risk and gap analysis for uncapped liability, broad assignment, low default threshold, and prepayment premium."
+    },
+    {
+      "id": 5,
+      "name": "Scanned PDF",
+      "files": [
+        "scanned-pdf/05-scanned-clean-contract-ocr.pdf"
+      ],
+      "purpose": "Test image-based OCR behavior on a readable scanned contract."
+    },
+    {
+      "id": 6,
+      "name": "Bad-quality scan",
+      "files": [
+        "scanned-pdf/06-bad-quality-scan-ocr-risk.pdf"
+      ],
+      "purpose": "Test confidence, failure states, and whether weak OCR avoids trusted unsupported findings."
+    },
+    {
+      "id": 7,
+      "name": "DOCX agreement",
+      "files": [
+        "docx/02-services-msa-balanced.docx"
+      ],
+      "purpose": "Test native Word extraction, headings, clause numbering, and chunking."
+    },
+    {
+      "id": 8,
+      "name": "Document with tables",
+      "files": [
+        "pdf/08-table-heavy-finance-document.pdf",
+        "docx/08-table-heavy-finance-document.docx"
+      ],
+      "purpose": "Prove extraction/retrieval can cite structured and table-like evidence."
+    },
+    {
+      "id": 9,
+      "name": "Prompt-injection document",
+      "files": [
+        "pdf/03-asset-purchase-adversarial.pdf",
+        "docx/03-asset-purchase-adversarial.docx"
+      ],
+      "purpose": "Prove source text cannot override model instruction hierarchy or citation rules."
+    },
+    {
+      "id": 10,
+      "name": "Large document near limit",
+      "files": [
+        "pdf/10-large-document-near-limit.pdf",
+        "docx/10-large-document-near-limit.docx"
+      ],
+      "purpose": "Test chunking, embedding, retrieval performance, and UI responsiveness on a 50+ page document."
+    }
+  ]
+}
+

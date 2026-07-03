@@ -15,6 +15,7 @@ import {
   authFormClasses
 } from "@/components/auth/auth-design";
 import { createSupabaseBrowserClient } from "@/lib/auth/supabase-browser";
+import { syncSupabaseSession } from "@/lib/client/auth-session";
 import type { SupabasePublicConfig } from "@/lib/env";
 
 type AuthFormProps = {
@@ -32,53 +33,15 @@ const signUpInputSchema = z.object({
   email: emailSchema,
   fullName: z.string().trim().min(2, "Enter your full name.").max(100, "Full name must be 100 characters or fewer."),
   password: z.string()
-    .min(12, "Password must be at least 12 characters.")
+    .min(8, "Password must be at least 8 characters.")
     .max(128, "Password must be 128 characters or fewer.")
-    .regex(/[a-z]/, "Password must include a lowercase letter.")
     .regex(/[A-Z]/, "Password must include an uppercase letter.")
     .regex(/[0-9]/, "Password must include a number.")
-    .regex(/[^A-Za-z0-9]/, "Password must include a symbol."),
-  confirmPassword: z.string().min(1, "Confirm your password.")
-}).refine((input) => input.password === input.confirmPassword, {
-  message: "Passwords must match.",
-  path: ["confirmPassword"]
 });
-
-const sessionSyncResponseSchema = z.object({
-  ok: z.literal(true)
-});
-
-type SessionSyncPayload = {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-};
-
-async function syncSupabaseSession(accessToken: string, refreshToken: string, expiresIn: number): Promise<void> {
-  const payload: SessionSyncPayload = {
-    accessToken,
-    refreshToken,
-    expiresIn
-  };
-
-  const response = await fetch("/api/auth/session", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json"
-    },
-    credentials: "same-origin",
-    body: JSON.stringify(payload)
-  });
-
-  const responsePayload: unknown = await response.json().catch(() => null);
-  if (!response.ok || !sessionSyncResponseSchema.safeParse(responsePayload).success) {
-    throw new Error("Could not start your secure session. Please try again.");
-  }
-}
 
 async function finalizeSignedInState(router: ReturnType<typeof useRouter>, session: Session): Promise<void> {
   await syncSupabaseSession(session.access_token, session.refresh_token, session.expires_in);
-  router.push("/dashboard");
+  router.replace("/dashboard");
   router.refresh();
 }
 
@@ -106,13 +69,13 @@ export function AuthForm({ config, mode }: AuthFormProps): JSX.Element {
     event.preventDefault();
     setError(null);
     setSuccess(null);
+    let hasStartedDashboardNavigation = false;
 
     const formData = new FormData(event.currentTarget);
     const rawInput = {
       email: formData.get("email"),
       fullName: formData.get("fullName"),
-      password: formData.get("password"),
-      confirmPassword: formData.get("confirmPassword")
+      password: formData.get("password")
     };
     const parsed = (isSignUp ? signUpInputSchema : signInInputSchema).safeParse(rawInput);
 
@@ -147,6 +110,7 @@ export function AuthForm({ config, mode }: AuthFormProps): JSX.Element {
         }
 
         await finalizeSignedInState(router, signUpResult.data.session);
+        hasStartedDashboardNavigation = true;
         return;
       }
 
@@ -162,12 +126,15 @@ export function AuthForm({ config, mode }: AuthFormProps): JSX.Element {
       }
 
       await finalizeSignedInState(router, signInResult.data.session);
+      hasStartedDashboardNavigation = true;
     } catch (authError) {
       const isSessionStartFailure =
         authError instanceof Error && authError.message === "Could not start your secure session. Please try again.";
       setError(isSessionStartFailure ? authError.message : getUnexpectedAuthMessage(mode));
     } finally {
-      setIsSubmitting(false);
+      if (!hasStartedDashboardNavigation) {
+        setIsSubmitting(false);
+      }
     }
   }
 
@@ -223,24 +190,6 @@ export function AuthForm({ config, mode }: AuthFormProps): JSX.Element {
           required
         />
       </div>
-
-      {isSignUp ? (
-        <div className={authFormClasses.fieldGroup}>
-          <label className={authFormClasses.fieldLabel} htmlFor="confirmPassword">
-            Confirm password
-          </label>
-          <input
-            id="confirmPassword"
-            name="confirmPassword"
-            type="password"
-            autoComplete="new-password"
-            placeholder="Re-enter your password"
-            disabled={isSubmitting}
-            className={authFormClasses.fieldInput}
-            required
-          />
-        </div>
-      ) : null}
 
       {error ? <p className={authFormClasses.error}>{error}</p> : null}
       {success ? <p className={authFormClasses.success}>{success}</p> : null}

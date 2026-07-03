@@ -1,15 +1,17 @@
 # AGENTS.md
 
-Document intelligence workflow. Inspect first; keep diffs focused.
+Private doc intelligence: intake -> extract -> agentic RAG -> checklist findings -> cited matrix -> reports -> review/export -> scoring.
 
-Build a private document operations system, not a chatbot: upload -> storage -> OCR -> extraction -> status tracking -> versioned artifacts -> grounded Q&A -> export -> audit/evals.
+Current: upload/auth/private storage, chunks/embeddings, Claude Q&A+cites, audit, static review UI.
 
-Act quickly, avoid wasting tokens, and keep responses as brief as the task allows. Follow existing boundaries: `src/app` orchestrates, `src/components` renders UI, `src/lib/services` wraps operations/providers, `src/lib` holds shared utilities, `src/types` owns contracts, `prisma` owns schema.
+Inspect first; focused diffs. AI: grounded, typed, cited; parse JSON defensively.
 
-No new packages, providers, env vars, auth/persistence changes, `any`, public file URLs, sensitive logs, direct `process.env` outside `src/lib/env.ts`, or UI persistence access without approval. Always auth-check and ownership-check document operations.
+Boundaries: `src/app` orchestrates; `src/components` renders; `src/lib*`, `src/types`, `prisma` own logic/contracts/schema.
 
-AI outputs must be grounded, typed, JSON-parsed defensively, and never trusted raw. Explain key system concepts plainly when useful.
+Doc ops need auth+ownership.
 
-Before change tasks, give a concise step rundown, then implement. Before review-ready: `npm run typecheck`, `npm run lint`, `npm run test`, `npm run build`.
+Approval: no new dependencies, providers, env vars, auth behavior, storage behavior, public URLs, `any`, sensitive logs, or direct `process.env` without explicit owner approval before execution and a checked-in change-control record. When controlled production work is required, ask for owner approval with the reason and impact, then execute after approval.
 
-Never work or commit directly on `main`; use `feature/*`, `fix/*`, or `chore/*`. Never commit without confirmed message. Push/PR/CI/Greptile only when ready for `main`; merge only when clean and approved.
+Review-ready: typecheck, lint, test, build.
+
+Git: no `main`; commit/push/PR/merge by approval.

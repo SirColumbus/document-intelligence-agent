@@ -25,7 +25,7 @@ function getAuthMode(mode: string | string[] | undefined): "login" | "signup" {
 
 function AuthProcessingVisual(): JSX.Element {
   return (
-    <aside className="auth-system-visual hidden min-h-screen flex-1 items-center justify-center overflow-hidden bg-[#f6f5f2] lg:flex" aria-hidden="true">
+    <aside className="auth-system-visual hidden h-dvh min-h-dvh flex-1 items-center justify-center overflow-hidden bg-[#f6f5f2] lg:flex" aria-hidden="true">
       <div className="auth-system-tube">
         <div className="w-[290px] rounded-xl border border-stone-200 bg-white text-stone-950 shadow-sm">
           <div className="flex items-center justify-between border-b border-stone-200 px-4 py-3">
@@ -71,8 +71,8 @@ export default async function AuthPage({ searchParams }: AuthPageProps): Promise
 
   if (!supabaseConfig) {
     return (
-      <main className="flex min-h-screen bg-[#f6f5f2] text-stone-950">
-        <section className="flex min-h-screen w-full items-center justify-center bg-[#faf9f6] px-6 py-10 lg:w-[47%]">
+      <main className="flex h-dvh min-h-dvh overflow-hidden bg-[#f6f5f2] text-stone-950">
+        <section className="flex h-dvh min-h-dvh w-full items-center justify-center bg-[#161616] px-6 py-10 lg:w-[47%]">
           <SupabaseSetupPanel variant="auth" />
         </section>
         <AuthProcessingVisual />
@@ -94,22 +94,22 @@ export default async function AuthPage({ searchParams }: AuthPageProps): Promise
   const isSignUp = authMode === "signup";
 
   return (
-    <main className="flex min-h-screen overflow-hidden bg-[#f6f5f2] text-stone-950">
-      <section className="flex min-h-screen w-full items-center justify-center border-r border-stone-200 bg-[#faf9f6] px-6 py-10 lg:w-[47%]">
+    <main className="flex h-dvh min-h-dvh overflow-hidden bg-[#f6f5f2] text-stone-950">
+      <section className="flex h-dvh min-h-dvh w-full items-center justify-center border-r border-[#2b2b2b] bg-[#161616] px-6 py-10 lg:w-[47%]">
         <div className="auth-form-frame min-h-[411px] w-full max-w-[380px] lg:-translate-y-10">
           <div className="flex flex-col justify-center">
             <Link href="/" className="mx-auto flex w-fit" aria-label="Document Intelligence home">
               <BrandLogo />
             </Link>
 
-            <h1 className="mt-6 text-center text-[31px] font-semibold leading-none tracking-normal text-stone-950">
+            <h1 className="mt-6 text-center text-[31px] font-semibold leading-none tracking-normal text-[#f3f3f3]">
               {isSignUp ? "Create an account" : "Log into your account"}
             </h1>
-            <p className="mt-3 text-center text-[13px] font-normal text-stone-600">
+            <p className="mt-3 text-center text-[13px] font-normal text-[#a7a7a7]">
               {isSignUp ? "Already have an account? " : "Don't have an account? "}
               <Link
                 href={isSignUp ? "/auth?mode=login" : "/auth?mode=signup"}
-                className="font-semibold text-stone-950 underline-offset-4 hover:underline"
+                className="font-semibold text-[#3DE99F] underline-offset-4 hover:underline"
               >
                 {isSignUp ? "Login" : "Sign Up"}
               </Link>

@@ -1,6 +1,5 @@
 import Link from "next/link";
 import {
-  ArrowRight,
   ClipboardCheck,
   FileSearch,
   FileText,
@@ -10,8 +9,9 @@ import {
   Sparkles
 } from "lucide-react";
 import { BrandLogo } from "@/components/brand-logo";
+import { HomeAuthActions } from "@/components/home-auth-actions";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
-import { isSupabaseAuthConfigured } from "@/lib/env";
+import { getOptionalSupabasePublicConfig } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
@@ -129,8 +129,9 @@ function DocumentIntelligenceVisual(): JSX.Element {
 }
 
 export default async function HomePage(): Promise<JSX.Element> {
-  const supabaseConfigured = isSupabaseAuthConfigured();
-  const user = supabaseConfigured ? await getCurrentUser() : null;
+  const supabaseConfig = getOptionalSupabasePublicConfig();
+  const user = supabaseConfig ? await getCurrentUser() : null;
+  const initialAuthenticated = Boolean(user);
 
   return (
     <main className="dia-grid min-h-screen overflow-hidden bg-[#f8f8f1] text-[#161616]">
@@ -148,30 +149,7 @@ export default async function HomePage(): Promise<JSX.Element> {
           </Link>
 
           <nav className="flex shrink-0 items-center gap-2">
-            {user ? (
-              <Link
-                href="/dashboard"
-                className="inline-flex whitespace-nowrap items-center gap-2 rounded-full border border-[#161616] bg-[#161616] px-4 py-2 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a]"
-              >
-                Dashboard
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
-            ) : (
-              <>
-                <Link
-                  href={supabaseConfigured ? "/auth?mode=login" : "#setup"}
-                  className="whitespace-nowrap rounded-full border border-[#161616]/20 bg-[#f8f8f1]/70 px-3.5 py-2 text-sm font-semibold text-[#161616] transition hover:border-[#161616] sm:px-4"
-                >
-                  Login
-                </Link>
-                <Link
-                  href={supabaseConfigured ? "/auth?mode=signup" : "#setup"}
-                  className="whitespace-nowrap rounded-full border border-[#161616] bg-[#161616] px-3.5 py-2 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a] sm:px-4"
-                >
-                  Sign Up
-                </Link>
-              </>
-            )}
+            <HomeAuthActions config={supabaseConfig} initialAuthenticated={initialAuthenticated} variant="nav" />
           </nav>
         </header>
 
@@ -189,19 +167,7 @@ export default async function HomePage(): Promise<JSX.Element> {
             </p>
 
             <div className="mt-7 flex flex-wrap gap-3">
-              <Link
-                href={user ? "/dashboard" : supabaseConfigured ? "/auth?mode=signup" : "#setup"}
-                className="inline-flex items-center gap-2 rounded-full border border-[#161616] bg-[#161616] px-5 py-3 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a]"
-              >
-                {user ? "Open dashboard" : "Sign Up"}
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
-              <Link
-                href={user ? "/upload" : supabaseConfigured ? "/auth?mode=login" : "#setup"}
-                className="inline-flex items-center gap-2 rounded-full border border-[#161616]/20 bg-[#f8f8f1]/70 px-5 py-3 text-sm font-semibold text-[#161616] transition hover:border-[#161616]"
-              >
-                {user ? "Upload document" : "Login"}
-              </Link>
+              <HomeAuthActions config={supabaseConfig} initialAuthenticated={initialAuthenticated} variant="hero" />
             </div>
 
             <div className="mt-9 grid border-y border-[#161616]/15 md:grid-cols-3">
@@ -247,7 +213,7 @@ export default async function HomePage(): Promise<JSX.Element> {
                 <p className="mt-3 text-sm leading-6 text-[#f8f8f1]/68">
                   API routes verify ownership before listing, reading, extracting, exporting, or deleting records.
                 </p>
-                {!supabaseConfigured ? (
+                {!supabaseConfig ? (
                   <p className="mt-4 border border-[#3DE9A0]/35 bg-[#3DE9A0]/10 p-3 text-sm leading-6 text-[#f8f8f1]">
                     Add Supabase keys in <span className="font-mono text-xs">.env.local</span> to enable sign up and log in locally.
                   </p>

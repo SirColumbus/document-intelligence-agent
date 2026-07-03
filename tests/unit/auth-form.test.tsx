@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AuthForm } from "@/app/auth/auth-form";
 import { createSupabaseBrowserClient } from "@/lib/auth/supabase-browser";
 
-const pushMock = jest.fn();
+const replaceMock = jest.fn();
 const refreshMock = jest.fn();
 const signInWithPasswordMock = jest.fn();
 const signUpMock = jest.fn();
@@ -11,7 +11,7 @@ const fetchMock = jest.fn();
 
 jest.mock("next/navigation", () => ({
   useRouter: () => ({
-    push: pushMock,
+    replace: replaceMock,
     refresh: refreshMock
   })
 }));
@@ -26,7 +26,7 @@ const config = {
   url: "https://example.supabase.co",
   anonKey: "anon-key"
 };
-const strongPassword = "Password123!";
+const validPassword = "Password1";
 
 function fillCommonFields(email: string, password: string): void {
   fireEvent.change(screen.getByLabelText(/enter email address/i), {
@@ -38,7 +38,7 @@ function fillCommonFields(email: string, password: string): void {
 }
 
 beforeEach(() => {
-  pushMock.mockReset();
+  replaceMock.mockReset();
   refreshMock.mockReset();
   signInWithPasswordMock.mockReset();
   signUpMock.mockReset();
@@ -61,7 +61,7 @@ beforeEach(() => {
 test("blocks invalid login input before any auth request", async () => {
   render(<AuthForm config={config} mode="login" />);
 
-  fillCommonFields("not-an-email", strongPassword);
+  fillCommonFields("not-an-email", validPassword);
   fireEvent.click(screen.getByRole("button", { name: "Login" }));
 
   expect(await screen.findByText("Enter a valid email address.")).toBeVisible();
@@ -84,7 +84,7 @@ test("logs in and redirects to the dashboard when credentials are valid", async 
 
   render(<AuthForm config={config} mode="login" />);
 
-  fillCommonFields("user@example.com", strongPassword);
+  fillCommonFields("user@example.com", validPassword);
   fireEvent.click(screen.getByRole("button", { name: "Login" }));
 
   await waitFor(() => {
@@ -92,8 +92,9 @@ test("logs in and redirects to the dashboard when credentials are valid", async 
       method: "POST"
     }));
   });
-  expect(pushMock).toHaveBeenCalledWith("/dashboard");
+  expect(replaceMock).toHaveBeenCalledWith("/dashboard");
   expect(refreshMock).toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Please wait..." })).toBeDisabled();
 });
 
 test("shows a generic login error when the provider rejects the credentials", async () => {
@@ -108,11 +109,11 @@ test("shows a generic login error when the provider rejects the credentials", as
 
   render(<AuthForm config={config} mode="login" />);
 
-  fillCommonFields("user@example.com", strongPassword);
+  fillCommonFields("user@example.com", validPassword);
   fireEvent.click(screen.getByRole("button", { name: "Login" }));
 
   expect(await screen.findByText("Invalid email or password.")).toBeVisible();
-  expect(pushMock).not.toHaveBeenCalled();
+  expect(replaceMock).not.toHaveBeenCalled();
 });
 
 test("signs up and redirects to the dashboard when signup returns a session", async () => {
@@ -129,34 +130,59 @@ test("signs up and redirects to the dashboard when signup returns a session", as
 
   render(<AuthForm config={config} mode="signup" />);
 
-  fillCommonFields("new-user@example.com", strongPassword);
+  fillCommonFields("new-user@example.com", validPassword);
   fireEvent.change(screen.getByLabelText(/full name/i), {
     target: { value: "New User" }
-  });
-  fireEvent.change(screen.getByLabelText(/confirm password/i), {
-    target: { value: strongPassword }
   });
   fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
 
   await waitFor(() => {
-    expect(pushMock).toHaveBeenCalledWith("/dashboard");
+    expect(replaceMock).toHaveBeenCalledWith("/dashboard");
   });
+  expect(screen.getByRole("button", { name: "Please wait..." })).toBeDisabled();
   expect(signInWithPasswordMock).not.toHaveBeenCalled();
 });
 
-test("blocks weak signup passwords before any auth request", async () => {
+test("blocks too-short signup passwords before any auth request", async () => {
   render(<AuthForm config={config} mode="signup" />);
 
-  fillCommonFields("new-user@example.com", "password123");
+  fillCommonFields("new-user@example.com", "short");
   fireEvent.change(screen.getByLabelText(/full name/i), {
     target: { value: "New User" }
   });
-  fireEvent.change(screen.getByLabelText(/confirm password/i), {
-    target: { value: "password123" }
+  fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
+
+  expect(await screen.findByText("Password must be at least 8 characters.")).toBeVisible();
+  expect(signUpMock).not.toHaveBeenCalled();
+  expect(signInWithPasswordMock).not.toHaveBeenCalled();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("blocks signup passwords without an uppercase letter before any auth request", async () => {
+  render(<AuthForm config={config} mode="signup" />);
+
+  fillCommonFields("new-user@example.com", "password1");
+  fireEvent.change(screen.getByLabelText(/full name/i), {
+    target: { value: "New User" }
   });
   fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
 
-  expect(await screen.findByText("Password must be at least 12 characters.")).toBeVisible();
+  expect(await screen.findByText("Password must include an uppercase letter.")).toBeVisible();
+  expect(signUpMock).not.toHaveBeenCalled();
+  expect(signInWithPasswordMock).not.toHaveBeenCalled();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("blocks signup passwords without a number before any auth request", async () => {
+  render(<AuthForm config={config} mode="signup" />);
+
+  fillCommonFields("new-user@example.com", "Password");
+  fireEvent.change(screen.getByLabelText(/full name/i), {
+    target: { value: "New User" }
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
+
+  expect(await screen.findByText("Password must include a number.")).toBeVisible();
   expect(signUpMock).not.toHaveBeenCalled();
   expect(signInWithPasswordMock).not.toHaveBeenCalled();
   expect(fetchMock).not.toHaveBeenCalled();
@@ -172,18 +198,15 @@ test("does not retry password login after signup succeeds without a session", as
 
   render(<AuthForm config={config} mode="signup" />);
 
-  fillCommonFields("new-user@example.com", strongPassword);
+  fillCommonFields("new-user@example.com", validPassword);
   fireEvent.change(screen.getByLabelText(/full name/i), {
     target: { value: "New User" }
-  });
-  fireEvent.change(screen.getByLabelText(/confirm password/i), {
-    target: { value: strongPassword }
   });
   fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
 
   expect(await screen.findByText("If a new account was created, check your email to confirm it, then log in.")).toBeVisible();
   expect(signInWithPasswordMock).not.toHaveBeenCalled();
-  expect(pushMock).not.toHaveBeenCalled();
+  expect(replaceMock).not.toHaveBeenCalled();
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
@@ -205,16 +228,13 @@ test("shows confirmation guidance when signup succeeds but cannot establish a se
 
   render(<AuthForm config={config} mode="signup" />);
 
-  fillCommonFields("confirm-me@example.com", strongPassword);
+  fillCommonFields("confirm-me@example.com", validPassword);
   fireEvent.change(screen.getByLabelText(/full name/i), {
     target: { value: "Confirm Me" }
-  });
-  fireEvent.change(screen.getByLabelText(/confirm password/i), {
-    target: { value: strongPassword }
   });
   fireEvent.click(screen.getByRole("button", { name: "Sign Up" }));
 
   expect(await screen.findByText("If a new account was created, check your email to confirm it, then log in.")).toBeVisible();
-  expect(pushMock).not.toHaveBeenCalled();
+  expect(replaceMock).not.toHaveBeenCalled();
   expect(fetchMock).not.toHaveBeenCalled();
 });

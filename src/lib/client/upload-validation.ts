@@ -56,9 +56,9 @@ export function validateUploadFormBeforeSubmit(input: UploadFormValidationInput)
   }
 
   if (input.name.length === 0) {
-    errors.name = "Name is required.";
+    errors.name = "Document name is required.";
   } else if (input.name.length > MAX_PIPELINE_NAME_LENGTH) {
-    errors.name = `Name must be ${MAX_PIPELINE_NAME_LENGTH} characters or fewer.`;
+    errors.name = `Document name must be ${MAX_PIPELINE_NAME_LENGTH} characters or fewer.`;
   }
 
   if (!isUploadDocumentTypeValue(input.documentType)) {

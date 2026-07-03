@@ -4,6 +4,9 @@ out
 coverage
 playwright-report
 test-results
+.DS_Store
+.safe-points/
+LARGE DOCS/
 .env
 .env.local
 .env.*.local

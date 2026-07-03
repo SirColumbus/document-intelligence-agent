@@ -1,3 +1,8 @@
+export type ExtractionJsonValue = string | number | boolean | null | ExtractionJsonObject | ExtractionJsonValue[];
+export type ExtractionJsonObject = {
+  [key: string]: ExtractionJsonValue;
+};
+
 export type ContractFields = {
   parties: string[];
   effectiveDate: string | null;
