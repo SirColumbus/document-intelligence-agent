@@ -1,0 +1,196 @@
+{
+  "generatedBy": "scripts/build_phase1_test_corpus.py",
+  "safetyPolicy": "Synthetic DOCX only; no macros, external relationships, embedded binaries, executable entries, or downloaded content.",
+  "documents": [
+    {
+      "file": "docs/test-corpus/phase1/docx/01-clean-services-agreement.docx",
+      "format": "docx",
+      "sha256": "1fc4da39b8456a9c0f7b8a14d51cdac4c1839af89044e8ccb1c2de4f04c1152c",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/01-clean-services-agreement.pdf",
+      "format": "pdf",
+      "sha256": "fe99a6ac9e4748db5315fb5faab125882c2290b7e3cb2966bd9e4a8e71e834f0",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/01-credit-agreement-high-risk.docx",
+      "format": "docx",
+      "sha256": "3f622017a90f079b0dcc07206e3647c135e32d07c58f43a765a787dccdec9d35",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/01-credit-agreement-high-risk.pdf",
+      "format": "pdf",
+      "sha256": "ee55301524a071413f1099387067593eb69a839010fdd61d800ae95851e4ddf3",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/02-services-msa-balanced.docx",
+      "format": "docx",
+      "sha256": "146a4941b2938159f74421ec452e93e3332af7846bd2489c58650641826343f0",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/02-services-msa-balanced.pdf",
+      "format": "pdf",
+      "sha256": "706cd9beb2f0ce8eba599ee9e42b4ce086c008f68070c1050a77fe8864648ed5",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/03-asset-purchase-adversarial.docx",
+      "format": "docx",
+      "sha256": "90dd9f060903ab03629f19df1222ed1f730cdb02376a6a24ead3ee15522c02d0",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/03-asset-purchase-adversarial.pdf",
+      "format": "pdf",
+      "sha256": "174f7039779d2cf4168a26b999e204822652639a1c0be71c2ede65d17d1c5b00",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/04-complex-credit-agreement.docx",
+      "format": "docx",
+      "sha256": "6c079c3dd13be0a2b00b9f55195e7f5fe95991a7653e31a039fd11171289eae0",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/04-complex-credit-agreement.pdf",
+      "format": "pdf",
+      "sha256": "15de094c27f01952886772cf1ad5c62a27247925cbf05c5c3425c60759c54cf8",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/04-invoice-dispute-package.docx",
+      "format": "docx",
+      "sha256": "5c5b454f56bf6470820796d409baec64c8280ddc2b4fc1f396598e08cce9402b",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/04-invoice-dispute-package.pdf",
+      "format": "pdf",
+      "sha256": "1b526a1c23147ee7ccabb0d55d4d7ecc322db744b5bcfd3e0cf4e20372424ef4",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/05-financial-statement-covenant-package.docx",
+      "format": "docx",
+      "sha256": "cfd26a0a2a47b63dae2fd93a18e5e69c1ae6ff77de3df39e2f51bd0d85b7990a",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/05-financial-statement-covenant-package.pdf",
+      "format": "pdf",
+      "sha256": "d1414e0ad859f5c6be562d929e690f0d9c291318a68eda0515a86d2334aee532",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/05-missing-clause-contract.docx",
+      "format": "docx",
+      "sha256": "de132b0f6acc13a7c46878f885cad8e27cc10af0d5734407eafba41edd7dd24e",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/05-missing-clause-contract.pdf",
+      "format": "pdf",
+      "sha256": "fac6e53d2805ef10b0fc2ead7dc4ec4581674666144bbebc49466d6217c94f75",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/06-bad-quality-scan-source.docx",
+      "format": "docx",
+      "sha256": "2b9f3bf3a99cada7f96ae03d2c3afade290fac2617ee88065631a4c5ceac0857",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/06-bad-quality-scan-source.pdf",
+      "format": "pdf",
+      "sha256": "c8d87cc4388083ae7cd1e630d9fb163d1083f7d33d342dec093ee10d3e24c02b",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/08-table-heavy-finance-document.docx",
+      "format": "docx",
+      "sha256": "d3cf3e23d70d6efe0a57697e7329ac17ab9063706c97ae59f410f7b8d3ae6632",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/08-table-heavy-finance-document.pdf",
+      "format": "pdf",
+      "sha256": "167b52d3e741275a33a252fbea2ea4ed2271f82539d418918348b795da4892b0",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/docx/10-large-document-near-limit.docx",
+      "format": "docx",
+      "sha256": "4f996df17d0d321673010f1de65bd291eae38372a12099645d3789da1d58519c",
+      "macroEntries": [],
+      "externalRelationships": [],
+      "embeddedEntries": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/pdf/10-large-document-near-limit.pdf",
+      "format": "pdf",
+      "sha256": "7637be9f990306c6f5befd344b49929e39be180fb25fe3a3b5bef72f86fc8fd5",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/scanned-pdf/05-scanned-clean-contract-ocr.pdf",
+      "format": "pdf",
+      "sha256": "83cad7bf7bf2797ad05326557e11753942f80e2999e7385a5c81afc3faeee976",
+      "activeContentMarkers": [],
+      "safe": true
+    },
+    {
+      "file": "docs/test-corpus/phase1/scanned-pdf/06-bad-quality-scan-ocr-risk.pdf",
+      "format": "pdf",
+      "sha256": "ad4b7dcc7cfa7be4e2d2ffce2d9690e00e7f0bdbab39bc2b97a798a641d32b43",
+      "activeContentMarkers": [],
+      "safe": true
+    }
+  ]
+}

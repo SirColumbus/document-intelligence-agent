@@ -14,6 +14,23 @@ enum DocumentStatus {
   FAILED
 }
 
+enum DocumentProcessingStageType {
+  QUEUED
+  TEXT_EXTRACTION
+  CHUNKING
+  EMBEDDING_INDEXING
+  METADATA_EXTRACTION
+  READY_FOR_CHECKLIST
+}
+
+enum DocumentProcessingStageStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
 enum DocumentType {
   CONTRACT
   INVOICE
@@ -32,126 +49,752 @@ enum ArtifactType {
 
 enum AuditAction {
   DOCUMENT_UPLOADED
+  EXTRACTION_QUEUED
   EXTRACTION_STARTED
   EXTRACTION_COMPLETED
   EXTRACTION_FAILED
+  CHECKLIST_RUN_STARTED
+  CHECKLIST_RUN_COMPLETED
+  CHECKLIST_RUN_FAILED
+  CHECKLIST_FINDING_APPROVED
+  CHECKLIST_FINDING_REJECTED
+  CHECKLIST_FINDING_NEEDS_REVIEW
   ARTIFACT_GENERATED
   ARTIFACT_REFINED
   ARTIFACT_EXPORTED
   DOCUMENT_DELETED
 }
 
+enum StorageCleanupStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum DocumentProcessingQueueOutboxStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum ChecklistRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum ProjectChecklistRunDocumentStatus {
+  QUEUED
+  STARTING_CHECKLIST
+  RUNNING_CHECKLIST
+  CHECKLIST_COMPLETED
+  MATRIX_PERSISTING
+  COMPLETED
+  FAILED
+}
+
+enum ChecklistFindingStatus {
+  FOUND
+  AT_RISK
+  NEEDS_REVIEW
+  NOT_FOUND
+}
+
+enum ChecklistFindingExecutionStatus {
+  COMPLETED
+  FAILED
+}
+
+enum ChecklistRiskLevel {
+  NONE
+  LOW
+  MEDIUM
+  HIGH
+  UNKNOWN
+}
+
+enum ChecklistReviewerStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  NEEDS_REVIEW
+}
+
+enum WorkflowTraceEventType {
+  EXTRACTION
+  CHUNKING_INDEXING
+  RETRIEVAL
+  MODEL_EVALUATION
+  CITATION_VERIFICATION
+  REVIEWER_DECISION
+  EXPORT_REVIEW_ACTION
+}
+
+enum WorkflowTraceEventStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+enum WorkflowPhaseTimingType {
+  DOCUMENT_PROCESSING
+  CHECKLIST_RUN
+  PROJECT_CHECKLIST_RUN
+  PROJECT_CHECKLIST_RUN_DOCUMENT
+  CHECKLIST_QUESTION
+  PROJECT_MATRIX_CELL
+}
+
+enum WorkflowPhaseTimingStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
 model Document {
-  id             String         @id @default(cuid())
-  userId         String
-  fileName       String
-  mimeType       String
-  sizeBytes      Int
-  storagePath    String
-  status         DocumentStatus @default(PENDING)
-  documentType   DocumentType   @default(UNKNOWN)
-  rawText        String?
-  pageCount      Int?
-  failureReason  String?
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
+  id                String         @id @default(cuid())
+  userId            String
+  projectId         String?
+  fileName          String
+  displayName       String
+  mimeType          String
+  sizeBytes         Int
+  storagePath       String
+  status            DocumentStatus @default(PENDING)
+  documentType      DocumentType   @default(UNKNOWN)
+  description       String?
+  rawText           String?
+  pageCount         Int?
+  failureReason     String?
+  processingRunId   String?
+  uploadRequestId   String?
+  uploadCompletedAt DateTime?
+  archivedAt        DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
 
-  extraction     Extraction?
-  artifacts      Artifact[]
-  conversations  AgentConversation[]
-  chunks         DocumentChunk[]
-  auditEvents    AuditEvent[]
+  project                      Project?                         @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  extraction                   Extraction?
+  artifacts                    Artifact[]
+  conversations                AgentConversation[]
+  chunks                       DocumentChunk[]
+  citations                    AgentMessageCitation[]
+  checklistRuns                ChecklistRun[]
+  checklistFindings            ChecklistFinding[]
+  checklistCitations           ChecklistFindingCitation[]
+  auditEvents                  AuditEvent[]
+  processingStages             DocumentProcessingStage[]
+  processingStageAttempts      DocumentProcessingStageAttempt[]
+  processingQueueOutboxEvents  DocumentProcessingQueueOutbox[]
+  projectMemberships           ProjectDocument[]
+  projectChecklistRunDocuments ProjectChecklistRunDocument[]
+  projectMatrixCells           ProjectMatrixCell[]
+  projectMatrixCellEvidence    ProjectMatrixCellEvidence[]
 
+  @@unique([userId, uploadRequestId])
   @@index([userId, createdAt])
   @@index([userId, status])
+  @@index([userId, status, createdAt])
+  @@index([userId, status, updatedAt])
+  @@index([userId, projectId])
+  @@index([userId, archivedAt, createdAt])
+}
+
+model Project {
+  id          String    @id @default(cuid())
+  userId      String
+  name        String
+  description String?
+  isImplicit  Boolean   @default(false)
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  documents             Document[]
+  projectDocuments      ProjectDocument[]
+  checklistRuns         ProjectChecklistRun[]
+  checklistRunDocuments ProjectChecklistRunDocument[]
+  matrixCells           ProjectMatrixCell[]
+  matrixCellEvidence    ProjectMatrixCellEvidence[]
+
+  @@index([userId, createdAt])
+  @@index([userId, archivedAt, createdAt])
+  @@index([userId, isImplicit, archivedAt, createdAt])
+}
+
+model ProjectDocument {
+  id         String   @id @default(cuid())
+  projectId  String
+  documentId String
+  userId     String
+  addedBy    String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  project  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, documentId])
+  @@index([userId, projectId])
+  @@index([userId, documentId])
+  @@index([projectId, createdAt])
+  @@index([documentId])
+}
+
+model DocumentProcessingStage {
+  id              String                        @id @default(cuid())
+  documentId      String
+  document        Document                      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  processingRunId String
+  stage           DocumentProcessingStageType
+  status          DocumentProcessingStageStatus @default(PENDING)
+  metrics         Json?
+  failureReason   String?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  failedAt        DateTime?
+  heartbeatAt     DateTime?
+  createdAt       DateTime                      @default(now())
+  updatedAt       DateTime                      @updatedAt
+
+  @@unique([documentId, processingRunId, stage])
+  @@index([documentId, processingRunId, updatedAt])
+  @@index([stage, status, heartbeatAt])
+}
+
+model DocumentProcessingStageAttempt {
+  id              String                        @id @default(cuid())
+  documentId      String
+  document        Document                      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  processingRunId String
+  stage           DocumentProcessingStageType
+  attemptNumber   Int
+  status          DocumentProcessingStageStatus
+  metrics         Json?
+  failureReason   String?
+  failureCode     String?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  failedAt        DateTime?
+  skippedAt       DateTime?
+  durationMs      Int?
+  createdAt       DateTime                      @default(now())
+
+  @@unique([documentId, processingRunId, stage, attemptNumber], map: "DocProcStageAttempt_docRun_stage_attempt_key")
+  @@index([documentId, processingRunId, stage, createdAt], map: "DocProcStageAttempt_docRun_stage_created_idx")
+  @@index([stage, status, createdAt], map: "DocProcStageAttempt_stage_status_created_idx")
 }
 
 model Extraction {
-  id          String       @id @default(cuid())
-  documentId  String       @unique
-  document    Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  type        DocumentType
-  fields      Json
-  confidence  Float
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id         String       @id @default(cuid())
+  documentId String       @unique
+  document   Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  type       DocumentType
+  fields     Json
+  confidence Float
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
 }
 
 model Artifact {
-  id                String            @id @default(cuid())
-  documentId        String
-  document          Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  type              ArtifactType
-  currentVersionId  String?
-  versions          ArtifactVersion[]
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
+  id               String            @id @default(cuid())
+  documentId       String
+  document         Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  type             ArtifactType
+  currentVersionId String?
+  versions         ArtifactVersion[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
 
   @@unique([documentId, type])
   @@index([documentId])
 }
 
 model ArtifactVersion {
-  id             String       @id @default(cuid())
-  artifactId     String
-  artifact       Artifact     @relation(fields: [artifactId], references: [id], onDelete: Cascade)
-  versionNumber  Int
-  content        String
-  format         String
-  refinePrompt   String?
-  createdBy      String
-  createdAt      DateTime     @default(now())
+  id            String   @id @default(cuid())
+  artifactId    String
+  artifact      Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  versionNumber Int
+  content       String
+  format        String
+  refinePrompt  String?
+  createdBy     String
+  createdAt     DateTime @default(now())
 
   @@unique([artifactId, versionNumber])
-  @@index([artifactId, versionNumber])
 }
 
 model AgentConversation {
-  id          String         @id @default(cuid())
-  documentId  String
-  document    Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  userId      String
-  messages    AgentMessage[]
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id         String         @id @default(cuid())
+  documentId String
+  document   Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId     String
+  messages   AgentMessage[]
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
 
   @@index([userId, documentId])
+  @@index([userId, updatedAt])
 }
 
 model AgentMessage {
-  id              String             @id @default(cuid())
-  conversationId  String
-  conversation    AgentConversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  role            String
-  content         String
-  createdAt       DateTime           @default(now())
+  id             String                 @id @default(cuid())
+  conversationId String
+  conversation   AgentConversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String
+  content        String
+  citations      AgentMessageCitation[]
+  createdAt      DateTime               @default(now())
 
   @@index([conversationId, createdAt])
+  @@index([conversationId, role])
+  @@index([role, createdAt])
+}
+
+model AgentMessageCitation {
+  id               String        @id @default(cuid())
+  messageId        String
+  message          AgentMessage  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  documentId       String
+  document         Document      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunkId          String
+  chunk            DocumentChunk @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+  citationIndex    Int
+  quotedText       String
+  pageNumber       Int?
+  section          String?
+  chunkPosition    Int
+  chunkContentHash String
+  relevanceScore   Float?
+  createdAt        DateTime      @default(now())
+
+  @@unique([messageId, citationIndex])
+  @@index([documentId])
+  @@index([chunkId])
 }
 
 model DocumentChunk {
-  id          String    @id @default(cuid())
-  documentId  String
-  document    Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  content     String
-  pageNumber  Int?
-  section     String?
-  position    Int
-  embedding   Json?
-  createdAt   DateTime  @default(now())
+  id                        String                       @id @default(cuid())
+  documentId                String
+  document                  Document                     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content                   String
+  pageNumber                Int?
+  section                   String?
+  position                  Int
+  // Schema contract: keep dimension in sync with DATABASE_EMBEDDING_VECTOR_DIMENSIONS.
+  // Vector reads and writes must go through scoped raw SQL helpers/functions.
+  embedding                 Unsupported("vector(1024)")?
+  citations                 AgentMessageCitation[]
+  checklistCitations        ChecklistFindingCitation[]
+  projectMatrixCellEvidence ProjectMatrixCellEvidence[]
+  createdAt                 DateTime                     @default(now())
 
   @@index([documentId, position])
 }
 
+model ChecklistTemplate {
+  id           String                @id @default(cuid())
+  key          String
+  name         String
+  description  String?
+  documentType DocumentType
+  version      Int                   @default(1)
+  isActive     Boolean               @default(true)
+  questions    ChecklistQuestion[]
+  runs         ChecklistRun[]
+  projectRuns  ProjectChecklistRun[]
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@unique([key, version])
+  @@index([documentType, isActive])
+}
+
+model ChecklistQuestion {
+  id                 String              @id @default(cuid())
+  templateId         String
+  template           ChecklistTemplate   @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  key                String
+  label              String
+  prompt             String
+  riskGuidance       String?
+  position           Int
+  required           Boolean             @default(true)
+  findings           ChecklistFinding[]
+  projectMatrixCells ProjectMatrixCell[]
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@unique([templateId, key])
+  @@index([templateId, position])
+}
+
+model ChecklistRun {
+  id                   String                        @id @default(cuid())
+  documentId           String
+  document             Document                      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId               String
+  templateId           String
+  template             ChecklistTemplate             @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  status               ChecklistRunStatus            @default(RUNNING)
+  activeRunKey         String?                       @unique
+  plannerJson          Json
+  failureReason        String?
+  totalQuestions       Int                           @default(0)
+  completedQuestions   Int                           @default(0)
+  verifiedFindingCount Int                           @default(0)
+  missingEvidenceCount Int                           @default(0)
+  citationSupportRate  Float?
+  averageConfidence    Float?
+  lockedAt             DateTime?
+  lockExpiresAt        DateTime?
+  lockToken            String?
+  startedAt            DateTime                      @default(now())
+  completedAt          DateTime?
+  failedAt             DateTime?
+  createdAt            DateTime                      @default(now())
+  updatedAt            DateTime                      @updatedAt
+  findings             ChecklistFinding[]
+  projectRunDocuments  ProjectChecklistRunDocument[]
+
+  @@index([documentId, createdAt])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([status, lockExpiresAt])
+}
+
+model ProjectChecklistRun {
+  id                   String                        @id @default(cuid())
+  projectId            String
+  project              Project                       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId               String
+  templateId           String
+  template             ChecklistTemplate             @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  status               ChecklistRunStatus            @default(RUNNING)
+  activeRunKey         String?                       @unique
+  plannerJson          Json
+  failureReason        String?
+  totalDocuments       Int                           @default(0)
+  completedDocuments   Int                           @default(0)
+  failedDocuments      Int                           @default(0)
+  totalQuestions       Int                           @default(0)
+  completedQuestions   Int                           @default(0)
+  verifiedFindingCount Int                           @default(0)
+  missingEvidenceCount Int                           @default(0)
+  citationSupportRate  Float?
+  averageConfidence    Float?
+  lockedAt             DateTime?
+  lockExpiresAt        DateTime?
+  lockToken            String?
+  startedAt            DateTime                      @default(now())
+  completedAt          DateTime?
+  failedAt             DateTime?
+  createdAt            DateTime                      @default(now())
+  updatedAt            DateTime                      @updatedAt
+  documents            ProjectChecklistRunDocument[]
+  matrixCells          ProjectMatrixCell[]
+  matrixCellEvidence   ProjectMatrixCellEvidence[]
+
+  @@index([projectId, createdAt])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([status, lockExpiresAt])
+}
+
+model ProjectChecklistRunDocument {
+  id                   String                            @id @default(cuid())
+  projectRunId         String
+  projectRun           ProjectChecklistRun               @relation(fields: [projectRunId], references: [id], onDelete: Cascade)
+  projectId            String
+  project              Project                           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  documentId           String
+  document             Document                          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  projectDocumentId    String?
+  documentRunId        String?
+  documentRun          ChecklistRun?                     @relation(fields: [documentRunId], references: [id], onDelete: SetNull)
+  userId               String
+  status               ProjectChecklistRunDocumentStatus @default(QUEUED)
+  failureReason        String?
+  totalQuestions       Int                               @default(0)
+  completedQuestions   Int                               @default(0)
+  verifiedFindingCount Int                               @default(0)
+  missingEvidenceCount Int                               @default(0)
+  citationSupportRate  Float?
+  averageConfidence    Float?
+  startedAt            DateTime?
+  completedAt          DateTime?
+  failedAt             DateTime?
+  createdAt            DateTime                          @default(now())
+  updatedAt            DateTime                          @updatedAt
+  matrixCells          ProjectMatrixCell[]
+  matrixCellEvidence   ProjectMatrixCellEvidence[]
+
+  @@unique([projectRunId, documentId])
+  @@index([projectId, createdAt])
+  @@index([projectDocumentId])
+  @@index([documentId])
+  @@index([documentRunId])
+  @@index([userId, projectId])
+  @@index([status, updatedAt])
+}
+
+model ChecklistFinding {
+  id                    String                          @id @default(cuid())
+  runId                 String
+  run                   ChecklistRun                    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  documentId            String
+  document              Document                        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  questionId            String
+  question              ChecklistQuestion               @relation(fields: [questionId], references: [id], onDelete: Restrict)
+  status                ChecklistFindingStatus
+  executionStatus       ChecklistFindingExecutionStatus @default(COMPLETED)
+  riskLevel             ChecklistRiskLevel              @default(UNKNOWN)
+  answer                String
+  rationale             String?
+  confidence            Float?
+  modelJson             Json
+  citationQuoteVerified Boolean                         @default(false)
+  evidenceMissing       Boolean                         @default(false)
+  qualityIssues         Json
+  reviewerStatus        ChecklistReviewerStatus         @default(PENDING)
+  reviewerNote          String?
+  reviewedBy            String?
+  reviewedAt            DateTime?
+  createdAt             DateTime                        @default(now())
+  updatedAt             DateTime                        @updatedAt
+  citations             ChecklistFindingCitation[]
+  projectMatrixCells    ProjectMatrixCell[]
+
+  @@unique([runId, questionId])
+  @@index([documentId, status])
+  @@index([documentId, executionStatus])
+  @@index([reviewerStatus, updatedAt])
+}
+
+model ProjectMatrixCell {
+  id                    String                          @id @default(cuid())
+  projectRunId          String
+  projectRun            ProjectChecklistRun             @relation(fields: [projectRunId], references: [id], onDelete: Cascade)
+  projectRunDocumentId  String
+  projectRunDocument    ProjectChecklistRunDocument     @relation(fields: [projectRunDocumentId], references: [id], onDelete: Cascade)
+  projectId             String
+  project               Project                         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectDocumentId     String
+  documentId            String
+  document              Document                        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  sourceFindingId       String
+  sourceFinding         ChecklistFinding                @relation(fields: [sourceFindingId], references: [id], onDelete: Cascade)
+  questionId            String
+  question              ChecklistQuestion               @relation(fields: [questionId], references: [id], onDelete: Restrict)
+  status                ChecklistFindingStatus
+  executionStatus       ChecklistFindingExecutionStatus @default(COMPLETED)
+  riskLevel             ChecklistRiskLevel              @default(UNKNOWN)
+  answer                String
+  rationale             String?
+  confidence            Float?
+  modelJson             Json
+  citationQuoteVerified Boolean                         @default(false)
+  evidenceMissing       Boolean                         @default(false)
+  qualityIssues         Json
+  reviewerStatus        ChecklistReviewerStatus         @default(PENDING)
+  reviewerNote          String?
+  reviewedBy            String?
+  reviewedAt            DateTime?
+  createdAt             DateTime                        @default(now())
+  updatedAt             DateTime                        @updatedAt
+  evidence              ProjectMatrixCellEvidence[]
+
+  @@unique([projectRunId, documentId, questionId])
+  @@index([projectId, projectRunId])
+  @@index([projectRunDocumentId, questionId])
+  @@index([projectDocumentId])
+  @@index([documentId, status])
+  @@index([sourceFindingId])
+  @@index([reviewerStatus, updatedAt])
+}
+
+model ProjectMatrixCellEvidence {
+  id                   String                      @id @default(cuid())
+  cellId               String
+  cell                 ProjectMatrixCell           @relation(fields: [cellId], references: [id], onDelete: Cascade)
+  projectRunId         String
+  projectRun           ProjectChecklistRun         @relation(fields: [projectRunId], references: [id], onDelete: Cascade)
+  projectRunDocumentId String
+  projectRunDocument   ProjectChecklistRunDocument @relation(fields: [projectRunDocumentId], references: [id], onDelete: Cascade)
+  projectId            String
+  project              Project                     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectDocumentId    String
+  documentId           String
+  document             Document                    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunkId              String
+  chunk                DocumentChunk               @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+  citationIndex        Int
+  quotedText           String
+  pageNumber           Int?
+  section              String?
+  chunkPosition        Int
+  chunkContentHash     String
+  relevanceScore       Float?
+  verified             Boolean                     @default(true)
+  createdAt            DateTime                    @default(now())
+
+  @@unique([cellId, citationIndex])
+  @@index([projectId, projectRunId])
+  @@index([projectRunDocumentId])
+  @@index([projectDocumentId])
+  @@index([documentId])
+  @@index([chunkId])
+}
+
+model ChecklistFindingCitation {
+  id               String           @id @default(cuid())
+  findingId        String
+  finding          ChecklistFinding @relation(fields: [findingId], references: [id], onDelete: Cascade)
+  documentId       String
+  document         Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunkId          String
+  chunk            DocumentChunk    @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+  citationIndex    Int
+  quotedText       String
+  pageNumber       Int?
+  section          String?
+  chunkPosition    Int
+  chunkContentHash String
+  relevanceScore   Float?
+  verified         Boolean          @default(true)
+  createdAt        DateTime         @default(now())
+
+  @@unique([findingId, citationIndex])
+  @@index([documentId])
+  @@index([chunkId])
+}
+
 model AuditEvent {
-  id          String      @id @default(cuid())
-  userId      String
-  documentId  String?
-  document    Document?   @relation(fields: [documentId], references: [id], onDelete: SetNull)
-  action      AuditAction
-  metadata    Json?
-  createdAt   DateTime    @default(now())
+  id         String      @id @default(cuid())
+  userId     String
+  documentId String?
+  document   Document?   @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  action     AuditAction
+  metadata   Json?
+  createdAt  DateTime    @default(now())
 
   @@index([userId, createdAt])
   @@index([documentId, createdAt])
+}
+
+model WorkflowTraceEvent {
+  id                   String                   @id @default(cuid())
+  userId               String
+  projectId            String?
+  projectRunId         String?
+  projectRunDocumentId String?
+  projectDocumentId    String?
+  documentId           String?
+  documentRunId        String?
+  sourceFindingId      String?
+  projectMatrixCellId  String?
+  questionId           String?
+  eventType            WorkflowTraceEventType
+  status               WorkflowTraceEventStatus @default(COMPLETED)
+  sequence             Int
+  title                String
+  summary              String
+  metadata             Json?
+  dedupeKey            String?                  @unique
+  occurredAt           DateTime                 @default(now())
+  createdAt            DateTime                 @default(now())
+
+  @@index([userId, occurredAt, id])
+  @@index([projectId, projectRunId, occurredAt, id])
+  @@index([projectMatrixCellId, sequence, occurredAt, id])
+  @@index([documentId, occurredAt, id])
+  @@index([sourceFindingId, occurredAt, id])
+}
+
+model WorkflowPhaseTiming {
+  id                   String                    @id @default(cuid())
+  userId               String
+  documentId           String?
+  processingRunId      String?
+  checklistRunId       String?
+  projectId            String?
+  projectRunId         String?
+  projectRunDocumentId String?
+  projectDocumentId    String?
+  questionId           String?
+  projectMatrixCellId  String?
+  phaseType            WorkflowPhaseTimingType
+  phaseName            String
+  status               WorkflowPhaseTimingStatus @default(RUNNING)
+  startedAt            DateTime
+  completedAt          DateTime?
+  failedAt             DateTime?
+  durationMs           Int?
+  inputCount           Int?
+  outputCount          Int?
+  retrievedChunkCount  Int?
+  citationCount        Int?
+  findingCount         Int?
+  documentCount        Int?
+  questionCount        Int?
+  provider             String?
+  model                String?
+  errorClass           String?
+  errorCode            String?
+  dedupeKey            String?
+  createdAt            DateTime                  @default(now())
+  updatedAt            DateTime                  @updatedAt
+
+  @@unique([userId, dedupeKey], map: "WorkflowPhaseTiming_user_dedupe_key")
+  @@index([userId, startedAt, id])
+  @@index([documentId, processingRunId, phaseType, startedAt])
+  @@index([checklistRunId, phaseType, startedAt])
+  @@index([projectId, projectRunId, phaseType, startedAt])
+  @@index([projectRunDocumentId, phaseType, startedAt])
+  @@index([projectMatrixCellId, phaseType, startedAt])
+}
+
+model StorageCleanupTask {
+  id          String               @id @default(cuid())
+  userId      String
+  documentId  String
+  storagePath String
+  status      StorageCleanupStatus @default(PENDING)
+  attempts    Int                  @default(0)
+  lockedAt    DateTime?
+  completedAt DateTime?
+  lastError   String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([documentId])
+}
+
+model DocumentProcessingQueueOutbox {
+  id              String                               @id @default(cuid())
+  documentId      String
+  document        Document                             @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  userId          String
+  processingRunId String
+  eventName       String
+  status          DocumentProcessingQueueOutboxStatus  @default(PENDING)
+  attempts        Int                                  @default(0)
+  lockedAt        DateTime?
+  nextAttemptAt   DateTime?
+  completedAt     DateTime?
+  lastError       String?
+  createdAt       DateTime                             @default(now())
+  updatedAt       DateTime                             @updatedAt
+
+  @@unique([documentId, processingRunId, eventName], map: "DocProcQueueOutbox_document_run_event_key")
+  @@index([status, nextAttemptAt, createdAt], map: "DocProcQueueOutbox_status_next_created_idx")
+  @@index([status, lockedAt], map: "DocProcQueueOutbox_status_locked_idx")
+  @@index([userId, createdAt], map: "DocProcQueueOutbox_user_created_idx")
+  @@index([documentId, processingRunId], map: "DocProcQueueOutbox_document_run_idx")
 }

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
-import { ClerkProvider } from "@clerk/nextjs";
 import { Toaster } from "sonner";
-import { getOptionalClerkPublishableKey } from "@/lib/env";
+import { SupabaseSessionSync } from "@/components/auth/supabase-session-sync";
+import { getOptionalSupabasePublicConfig } from "@/lib/env";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -10,23 +10,15 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>): JSX.Element {
-  const publishableKey = getOptionalClerkPublishableKey();
-  const body = (
+  const supabaseConfig = getOptionalSupabasePublicConfig();
+
+  return (
     <html lang="en">
       <body>
+        {supabaseConfig ? <SupabaseSessionSync config={supabaseConfig} /> : null}
         {children}
         <Toaster richColors position="top-right" />
       </body>
     </html>
-  );
-
-  if (!publishableKey) {
-    return body;
-  }
-
-  return (
-    <ClerkProvider publishableKey={publishableKey}>
-      {body}
-    </ClerkProvider>
   );
 }

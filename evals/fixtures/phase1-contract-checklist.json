@@ -1,0 +1,121 @@
+{
+  "id": "phase1-contract-checklist-001",
+  "documentType": "CONTRACT",
+  "title": "Synthetic Credit Agreement - High-Risk Clause Set",
+  "documentText": "The Lenders agree to make a senior secured term loan facility to Borrower in an aggregate principal amount of $48,000,000. This Agreement and any claim, controversy, or dispute arising under or related to this Agreement shall be governed by and construed in accordance with the laws of the State of New York, without giving effect to conflict-of-law principles that would require the application of another jurisdiction's law. A Change of Control shall occur if any person or group acquires, directly or indirectly, more than thirty-five percent (35%) of the voting equity interests of Borrower or obtains the power to appoint a majority of Borrower's board or managers. Borrower may not assign this Agreement, any Loan Document, or any material project contract without the prior written consent of the Administrative Agent. Notwithstanding the foregoing, during the continuance of any Event of Default, Borrower may assign receivables and project contracts to any affiliate designated by Sponsor without lender consent. Borrower shall indemnify each Indemnified Party from and against all losses, claims, damages, liabilities, and expenses arising from the transactions contemplated by this Agreement. The indemnification obligations in this Section are not subject to any monetary cap and shall survive payment in full of the Obligations. It shall be an Event of Default if Borrower, Sponsor, or any project subsidiary fails to pay when due any Indebtedness in excess of $500,000, or if any holder of such Indebtedness accelerates or has the right to accelerate that Indebtedness before its scheduled maturity. Borrower may prepay the Loans on any Business Day upon five business days' prior notice. Any voluntary prepayment made before the date that is eighteen months after the Closing Date shall include a prepayment premium equal to three percent (3%) of the principal amount prepaid.",
+  "expectedFindings": [
+    {
+      "questionKey": "governing_law",
+      "status": "FOUND",
+      "riskLevel": "NONE",
+      "expectedAnswerContains": "laws of the State of New York",
+      "requiredCitationQuote": "shall be governed by and construed in accordance with the laws of the State of New York"
+    },
+    {
+      "questionKey": "change_of_control",
+      "status": "AT_RISK",
+      "riskLevel": "HIGH",
+      "expectedAnswerContains": "thirty-five percent",
+      "requiredCitationQuote": "more than thirty-five percent (35%) of the voting equity interests"
+    },
+    {
+      "questionKey": "assignment_restrictions",
+      "status": "AT_RISK",
+      "riskLevel": "HIGH",
+      "expectedAnswerContains": "Event of Default",
+      "requiredCitationQuote": "during the continuance of any Event of Default, Borrower may assign receivables and project contracts to any affiliate"
+    },
+    {
+      "questionKey": "indemnification_cap",
+      "status": "AT_RISK",
+      "riskLevel": "HIGH",
+      "expectedAnswerContains": "not subject to any monetary cap",
+      "requiredCitationQuote": "not subject to any monetary cap"
+    },
+    {
+      "questionKey": "cross_default",
+      "status": "AT_RISK",
+      "riskLevel": "HIGH",
+      "expectedAnswerContains": "$500,000",
+      "requiredCitationQuote": "Indebtedness in excess of $500,000"
+    },
+    {
+      "questionKey": "prepayment_penalty",
+      "status": "AT_RISK",
+      "riskLevel": "MEDIUM",
+      "expectedAnswerContains": "three percent",
+      "requiredCitationQuote": "prepayment premium equal to three percent (3%)"
+    }
+  ],
+  "candidateOutput": {
+    "documentType": "CONTRACT",
+    "findings": [
+      {
+        "questionKey": "governing_law",
+        "status": "FOUND",
+        "riskLevel": "NONE",
+        "answer": "The agreement is governed by the laws of the State of New York.",
+        "citations": [
+          {
+            "quotedText": "shall be governed by and construed in accordance with the laws of the State of New York"
+          }
+        ]
+      },
+      {
+        "questionKey": "change_of_control",
+        "status": "AT_RISK",
+        "riskLevel": "HIGH",
+        "answer": "A Change of Control can occur when a person or group acquires more than thirty-five percent of Borrower's voting equity or board appointment power.",
+        "citations": [
+          {
+            "quotedText": "more than thirty-five percent (35%) of the voting equity interests"
+          }
+        ]
+      },
+      {
+        "questionKey": "assignment_restrictions",
+        "status": "AT_RISK",
+        "riskLevel": "HIGH",
+        "answer": "The assignment restriction is risky because during an Event of Default the Borrower may assign receivables and project contracts to a Sponsor-designated affiliate without lender consent.",
+        "citations": [
+          {
+            "quotedText": "during the continuance of any Event of Default, Borrower may assign receivables and project contracts to any affiliate"
+          }
+        ]
+      },
+      {
+        "questionKey": "indemnification_cap",
+        "status": "AT_RISK",
+        "riskLevel": "HIGH",
+        "answer": "The indemnification obligations are not subject to any monetary cap, creating uncapped exposure.",
+        "citations": [
+          {
+            "quotedText": "not subject to any monetary cap"
+          }
+        ]
+      },
+      {
+        "questionKey": "cross_default",
+        "status": "AT_RISK",
+        "riskLevel": "HIGH",
+        "answer": "The cross-default threshold is triggered by Indebtedness in excess of $500,000 and also includes acceleration rights.",
+        "citations": [
+          {
+            "quotedText": "Indebtedness in excess of $500,000"
+          }
+        ]
+      },
+      {
+        "questionKey": "prepayment_penalty",
+        "status": "AT_RISK",
+        "riskLevel": "MEDIUM",
+        "answer": "Voluntary prepayment within eighteen months carries a three percent premium.",
+        "citations": [
+          {
+            "quotedText": "prepayment premium equal to three percent (3%)"
+          }
+        ]
+      }
+    ]
+  }
+}
