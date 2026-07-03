@@ -19,10 +19,12 @@ const agentsInstructions = readFileSync(join(process.cwd(), "AGENTS.md"), "utf8"
 describe("controlled surface change record", () => {
   it("keeps local governance explicit for controlled production surfaces", () => {
     expect(agentsInstructions).toContain(
-      "without explicit owner approval before execution and a checked-in change-control record"
+      "deps/providers/env/auth/storage/public URLs/`any`/sensitive logs/direct `process.env`"
     );
-    expect(agentsInstructions).toContain("no new dependencies, providers, env vars, auth behavior, storage behavior");
-    expect(agentsInstructions).toContain("ask for owner approval with the reason and impact, then execute after approval");
+    expect(agentsInstructions).toContain("owner OK+change-control before execution");
+    expect(agentsInstructions).toContain("no direct `main` pushes");
+    expect(agentsInstructions).toContain("push feature branches; open PRs to `main`");
+    expect(agentsInstructions).toContain("merge only after CI/review are clean or explicitly accepted");
   });
 
   it("documents the env/provider/auth/storage surfaces introduced by the branch", () => {
