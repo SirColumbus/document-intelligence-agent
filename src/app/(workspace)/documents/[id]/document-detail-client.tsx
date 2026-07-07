@@ -1,6 +1,7 @@
 "use client";
 
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowUp,
@@ -8,32 +9,34 @@ import {
   ChevronDown,
   Clock3,
   FileText,
-  Folder,
   Grid2X2,
-  History,
   Loader2,
   Lock,
-  MoreHorizontal,
   RefreshCw,
-  Search,
   Share2,
   Sparkles,
   TriangleAlert,
   Upload,
   X,
-  Zap
 } from "lucide-react";
 import { toast } from "sonner";
 import { isApiErrorResponse, isApiSuccessResponse } from "@/lib/client/api";
+import { useAdaptivePolling } from "@/lib/client/adaptive-polling";
 import type {
   AgentChatMessage,
   AgentCitation,
   AskDocumentQuestionResponse,
   ChecklistFindingCitation,
+  ChecklistFindingCitationsResponse,
   ChecklistFindingDetails,
+  ChecklistFindingListItem,
+  ChecklistFindingListResponse,
   ChecklistRunDetails,
+  ChecklistRunSummary,
   DeleteDocumentResponse,
   DocumentDetails,
+  DocumentWorkspaceStatus,
+  LatestChecklistRunWorkspaceResponse,
   QueueHealthResponse,
   QueueExtractionResponse,
   RunDocumentChecklistResponse,
@@ -53,7 +56,9 @@ type ChecklistStartStage = {
   description: string;
 };
 
-const DOCUMENT_POLL_INTERVAL_MS = 2500;
+const DOCUMENT_POLL_BASE_INTERVAL_MS = 2_500;
+const DOCUMENT_POLL_MAX_INTERVAL_MS = 30_000;
+const CHECKLIST_FINDING_PAGE_SIZE = 50;
 const CHECKLIST_START_STAGE_MS = 2200;
 const CHECKLIST_START_STAGES = [
   {
@@ -109,6 +114,10 @@ const VALID_CHECKLIST_EXECUTION_STATUSES = new Set<ChecklistFindingDetails["exec
 const VALID_RISK_LEVELS = new Set<ChecklistFindingDetails["riskLevel"]>(["NONE", "LOW", "MEDIUM", "HIGH", "UNKNOWN"]);
 const VALID_REVIEWER_STATUSES = new Set<ChecklistFindingDetails["reviewerStatus"]>(["PENDING", "APPROVED", "REJECTED", "NEEDS_REVIEW"]);
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object";
+}
+
 function subscribeToHydrationStore(): () => void {
   return () => undefined;
 }
@@ -121,16 +130,16 @@ function getServerHydrationSnapshot(): boolean {
   return false;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object";
-}
-
 function isDocumentStatus(value: unknown): value is DocumentDetails["status"] {
   return typeof value === "string" && VALID_STATUSES.has(value as DocumentDetails["status"]);
 }
 
 function isDocumentType(value: unknown): value is DocumentDetails["documentType"] {
   return typeof value === "string" && VALID_DOCUMENT_TYPES.has(value as DocumentDetails["documentType"]);
+}
+
+function isProjectReference(value: unknown): value is NonNullable<DocumentDetails["project"]> {
+  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string";
 }
 
 function isArtifactType(value: unknown): value is DocumentDetails["artifacts"][number]["type"] {
@@ -365,6 +374,55 @@ function isChecklistFindingDetails(value: unknown): value is ChecklistFindingDet
   );
 }
 
+function isChecklistFindingCitationPreview(value: unknown): value is ChecklistFindingListItem["primaryCitation"] {
+  if (value === null) {
+    return true;
+  }
+
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    isOptionalNumber(value.pageNumber) &&
+    isOptionalString(value.section) &&
+    typeof value.chunkPosition === "number"
+  );
+}
+
+function isChecklistFindingListItem(value: unknown): value is ChecklistFindingListItem {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    typeof value.id === "string" &&
+    typeof value.questionId === "string" &&
+    typeof value.questionKey === "string" &&
+    typeof value.questionLabel === "string" &&
+    typeof value.questionPrompt === "string" &&
+    typeof value.questionPosition === "number" &&
+    isFindingStatus(value.status) &&
+    isChecklistExecutionStatus(value.executionStatus) &&
+    isRiskLevel(value.riskLevel) &&
+    typeof value.answer === "string" &&
+    isOptionalString(value.rationale) &&
+    isOptionalNumber(value.confidence) &&
+    typeof value.citationQuoteVerified === "boolean" &&
+    typeof value.evidenceMissing === "boolean" &&
+    isStringArray(value.qualityIssues) &&
+    isReviewerStatus(value.reviewerStatus) &&
+    isOptionalString(value.reviewerNote) &&
+    isOptionalString(value.reviewedBy) &&
+    isOptionalString(value.reviewedAt) &&
+    typeof value.createdAt === "string" &&
+    typeof value.updatedAt === "string" &&
+    isNonNegativeInteger(value.citationCount) &&
+    isNonNegativeInteger(value.verifiedCitationCount) &&
+    isChecklistFindingCitationPreview(value.primaryCitation)
+  );
+}
+
 function isChecklistRunDetails(value: unknown): value is ChecklistRunDetails {
   if (!isRecord(value)) {
     return false;
@@ -395,7 +453,36 @@ function isChecklistRunDetails(value: unknown): value is ChecklistRunDetails {
   );
 }
 
-function isDocumentDetails(value: unknown): value is DocumentDetails {
+function isChecklistRunSummary(value: unknown): value is ChecklistRunSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    typeof value.id === "string" &&
+    typeof value.documentId === "string" &&
+    typeof value.templateId === "string" &&
+    typeof value.templateKey === "string" &&
+    typeof value.templateName === "string" &&
+    typeof value.templateVersion === "number" &&
+    isChecklistRunStatus(value.status) &&
+    isOptionalString(value.failureReason) &&
+    typeof value.totalQuestions === "number" &&
+    typeof value.completedQuestions === "number" &&
+    typeof value.verifiedFindingCount === "number" &&
+    typeof value.missingEvidenceCount === "number" &&
+    isOptionalNumber(value.citationSupportRate) &&
+    isOptionalNumber(value.averageConfidence) &&
+    typeof value.startedAt === "string" &&
+    isOptionalString(value.completedAt) &&
+    isOptionalString(value.failedAt) &&
+    typeof value.createdAt === "string" &&
+    typeof value.updatedAt === "string" &&
+    isNonNegativeInteger(value.findingCount)
+  );
+}
+
+function isDocumentWorkspaceStatus(value: unknown): value is DocumentWorkspaceStatus {
   if (!isRecord(value)) {
     return false;
   }
@@ -405,13 +492,13 @@ function isDocumentDetails(value: unknown): value is DocumentDetails {
     typeof value.fileName === "string" &&
     typeof value.displayName === "string" &&
     isOptionalString(value.description) &&
+    (value.project === null || isProjectReference(value.project)) &&
     typeof value.mimeType === "string" &&
     typeof value.sizeBytes === "number" &&
     isDocumentType(value.documentType) &&
     isDocumentStatus(value.status) &&
     typeof value.uploadDate === "string" &&
     typeof value.updatedAt === "string" &&
-    isOptionalString(value.rawText) &&
     (value.contentLoaded === undefined || typeof value.contentLoaded === "boolean") &&
     (value.workspaceLoaded === undefined || typeof value.workspaceLoaded === "boolean") &&
     isOptionalNumber(value.pageCount) &&
@@ -421,10 +508,38 @@ function isDocumentDetails(value: unknown): value is DocumentDetails {
     value.artifacts.every(isArtifactSummary) &&
     typeof value.chunkCount === "number" &&
     isDocumentIndexingProgress(value.indexingProgress) &&
-    isDocumentProcessingState(value.processingState) &&
-    Array.isArray(value.recentMessages) &&
-    value.recentMessages.every(isAgentChatMessage) &&
-    (value.checklistRun === null || isChecklistRunDetails(value.checklistRun))
+    isDocumentProcessingState(value.processingState)
+  );
+}
+
+function isLatestChecklistRunWorkspaceResponse(value: unknown): value is LatestChecklistRunWorkspaceResponse {
+  return (
+    isRecord(value) &&
+    typeof value.documentId === "string" &&
+    (value.run === null || isChecklistRunSummary(value.run)) &&
+    (value.findings === null || isChecklistFindingListResponse(value.findings))
+  );
+}
+
+function isChecklistFindingListResponse(value: unknown): value is ChecklistFindingListResponse {
+  return (
+    isRecord(value) &&
+    typeof value.documentId === "string" &&
+    typeof value.runId === "string" &&
+    Array.isArray(value.findings) &&
+    value.findings.every(isChecklistFindingListItem) &&
+    isOptionalString(value.nextCursor) &&
+    typeof value.hasMore === "boolean"
+  );
+}
+
+function isChecklistFindingCitationsResponse(value: unknown): value is ChecklistFindingCitationsResponse {
+  return (
+    isRecord(value) &&
+    typeof value.documentId === "string" &&
+    typeof value.findingId === "string" &&
+    Array.isArray(value.citations) &&
+    value.citations.every(isChecklistFindingCitation)
   );
 }
 
@@ -565,8 +680,8 @@ function formatIndexingProgress(progress: DocumentDetails["indexingProgress"]): 
   return `${progress.indexedChunks} / ${progress.totalChunks} chunks indexed`;
 }
 
-function getDisplayedCompletedQuestions(run: ChecklistRunDetails): number {
-  const completedQuestions = Math.max(run.completedQuestions, run.findings.length, 0);
+function getDisplayedCompletedQuestions(run: ChecklistRunSummary): number {
+  const completedQuestions = Math.max(run.completedQuestions, run.findingCount, 0);
   if (run.totalQuestions <= 0) {
     return completedQuestions;
   }
@@ -574,7 +689,7 @@ function getDisplayedCompletedQuestions(run: ChecklistRunDetails): number {
   return Math.min(completedQuestions, run.totalQuestions);
 }
 
-function formatChecklistRunProgress(run: ChecklistRunDetails): string {
+function formatChecklistRunProgress(run: ChecklistRunSummary): string {
   const completedQuestions = getDisplayedCompletedQuestions(run);
   if (run.totalQuestions <= 0) {
     const unit = completedQuestions === 1 ? "check" : "checks";
@@ -656,7 +771,7 @@ function formatRetryBlocker(message: string, action: string): string {
   return `${normalized}. Retry processing before ${action}.`;
 }
 
-function getFilterCount(items: ChecklistFindingDetails[], filter: VerificationFilter): number {
+function getFilterCount(items: ChecklistFindingListItem[], filter: VerificationFilter): number {
   if (filter === "all") {
     return items.length;
   }
@@ -668,16 +783,12 @@ function formatFindingNumber(position: number): string {
   return String(position).padStart(2, "0");
 }
 
-function getPrimaryCitation(finding: ChecklistFindingDetails): ChecklistFindingCitation | null {
-  return finding.citations[0] ?? null;
-}
-
-function formatCitationLabel(finding: ChecklistFindingDetails): string {
+function formatCitationLabel(finding: ChecklistFindingListItem): string {
   if (finding.executionStatus === "FAILED") {
     return "Execution failed";
   }
 
-  const citation = getPrimaryCitation(finding);
+  const citation = finding.primaryCitation;
   if (!citation) {
     return "No verified citation";
   }
@@ -690,6 +801,61 @@ function formatCitationMeta(citation: ChecklistFindingCitation, documentName: st
   const page = citation.pageNumber ? `page ${citation.pageNumber}` : "page unknown";
   const section = citation.section ? `${citation.section}, ` : "";
   return `${documentName} - ${section}${page}, chunk ${citation.chunkPosition}`;
+}
+
+function toChecklistRunSummary(run: ChecklistRunDetails): ChecklistRunSummary {
+  return {
+    id: run.id,
+    documentId: run.documentId,
+    templateId: run.templateId,
+    templateKey: run.templateKey,
+    templateName: run.templateName,
+    templateVersion: run.templateVersion,
+    status: run.status,
+    failureReason: run.failureReason,
+    totalQuestions: run.totalQuestions,
+    completedQuestions: run.completedQuestions,
+    verifiedFindingCount: run.verifiedFindingCount,
+    missingEvidenceCount: run.missingEvidenceCount,
+    citationSupportRate: run.citationSupportRate,
+    averageConfidence: run.averageConfidence,
+    startedAt: run.startedAt,
+    completedAt: run.completedAt,
+    failedAt: run.failedAt,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    findingCount: run.findings.length
+  };
+}
+
+function toChecklistFindingListItem(finding: ChecklistFindingDetails): ChecklistFindingListItem {
+  const { citations, ...findingWithoutCitations } = finding;
+  const primaryCitation = citations[0] ?? null;
+
+  return {
+    ...findingWithoutCitations,
+    citationCount: citations.length,
+    verifiedCitationCount: citations.filter((citation) => citation.verified).length,
+    primaryCitation: primaryCitation
+      ? {
+          pageNumber: primaryCitation.pageNumber,
+          section: primaryCitation.section,
+          chunkPosition: primaryCitation.chunkPosition
+        }
+      : null
+  };
+}
+
+function mergeDocumentWorkspaceStatus(currentDocument: DocumentDetails, status: DocumentWorkspaceStatus): DocumentDetails {
+  return {
+    ...currentDocument,
+    ...status,
+    rawText: currentDocument.rawText,
+    recentMessages: currentDocument.recentMessages,
+    checklistRun: currentDocument.checklistRun,
+    contentLoaded: status.contentLoaded ?? currentDocument.contentLoaded,
+    workspaceLoaded: true
+  };
 }
 
 function formatClockTime(value: string | null): string {
@@ -813,12 +979,30 @@ function ChecklistLoadingRows(): JSX.Element {
 }
 
 export function DocumentDetailClient({ initialDocument, initialQueueHealth = null }: DocumentDetailClientProps): JSX.Element {
+  const initialChecklistFindings = initialDocument.checklistRun?.findings.map(toChecklistFindingListItem) ?? [];
   const router = useRouter();
   const [document, setDocument] = useState<DocumentDetails>(initialDocument);
   const [messages, setMessages] = useState<AgentChatMessage[]>(initialDocument.recentMessages);
+  const [checklistRunSummary, setChecklistRunSummary] = useState<ChecklistRunSummary | null>(
+    initialDocument.checklistRun ? toChecklistRunSummary(initialDocument.checklistRun) : null
+  );
+  const [checklistFindings, setChecklistFindings] = useState<ChecklistFindingListItem[]>(initialChecklistFindings);
+  const [checklistFindingsLoaded, setChecklistFindingsLoaded] = useState(Boolean(initialDocument.checklistRun) || initialDocument.status !== "EXTRACTED");
+  const [checklistFindingsNextCursor, setChecklistFindingsNextCursor] = useState<string | null>(null);
+  const [hasMoreChecklistFindings, setHasMoreChecklistFindings] = useState(false);
+  const [isLoadingChecklistFindings, setIsLoadingChecklistFindings] = useState(false);
+  const [findingCitationsById, setFindingCitationsById] = useState<Record<string, ChecklistFindingCitation[]>>(() => {
+    const initialCitations: Record<string, ChecklistFindingCitation[]> = {};
+    for (const finding of initialDocument.checklistRun?.findings ?? []) {
+      initialCitations[finding.id] = finding.citations;
+    }
+    return initialCitations;
+  });
+  const [loadingCitationFindingId, setLoadingCitationFindingId] = useState<string | null>(null);
+  const [citationError, setCitationError] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [activeFilter, setActiveFilter] = useState<VerificationFilter>("all");
-  const [selectedItem, setSelectedItem] = useState<ChecklistFindingDetails | null>(null);
+  const [selectedItem, setSelectedItem] = useState<ChecklistFindingListItem | null>(null);
   const [reviewerNote, setReviewerNote] = useState("");
   const [isAsking, setIsAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
@@ -833,24 +1017,43 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const hasHydrated = useSyncExternalStore(subscribeToHydrationStore, getClientHydrationSnapshot, getServerHydrationSnapshot);
   const [pollError, setPollError] = useState<string | null>(null);
   const [lastQueueMode, setLastQueueMode] = useState<QueueExtractionResponse["queueMode"] | null>(null);
-  const hasActivePollRequest = useRef(false);
+  const previousDocumentStatusRef = useRef<DocumentDetails["status"]>(initialDocument.status);
   const indexingProgress = document.indexingProgress;
   const processingState = document.processingState;
   const indexingProgressText = formatIndexingProgress(indexingProgress);
   const indexingProgressPercent = getIndexingProgressPercent(indexingProgress);
   const isIndexed = indexingProgress.totalChunks > 0 && indexingProgress.indexedChunks === indexingProgress.totalChunks;
   const shouldShowIndexingProgress = indexingProgress.totalChunks > 0;
-  const checklistRun = document.checklistRun;
-  const checklistFindings = useMemo(() => checklistRun?.findings ?? [], [checklistRun]);
+  const checklistRun = checklistRunSummary;
   const isChecklistRunPolling = checklistRun?.status === "RUNNING";
   const isFailedChecklistRun = checklistRun?.status === "FAILED";
   const isProcessingStale = processingState.stalled;
   const hasRunningProcessingStage = processingState.stageStatus === "RUNNING";
-  const shouldPollDocumentSummary = !isWorkspaceLoading && (((PROCESSING_STATUSES.has(document.status) || hasRunningProcessingStage) && !isProcessingStale) || isChecklistRunPolling);
+  const shouldPollDocumentStatus = !isWorkspaceLoading && (PROCESSING_STATUSES.has(document.status) || hasRunningProcessingStage) && !isProcessingStale;
+  const shouldPollChecklistRun = !isWorkspaceLoading && isChecklistRunPolling;
+  const documentStatusPollResetKey = [
+    document.status,
+    document.updatedAt,
+    processingState.currentStage,
+    processingState.stageStatus,
+    processingState.progress.percent,
+    processingState.progress.indexedChunks
+  ].join(":");
+  const checklistRunPollResetKey = checklistRun
+    ? [
+        checklistRun.id,
+        checklistRun.status,
+        checklistRun.updatedAt,
+        checklistRun.completedQuestions,
+        checklistRun.verifiedFindingCount,
+        checklistRun.missingEvidenceCount
+      ].join(":")
+    : null;
+  const isChecklistWorkspaceLoading = !checklistFindingsLoaded && document.status === "EXTRACTED";
   const canRetryProcessing = processingState.retryable && !isRetrying;
   const canStartNewChecklistRun = !checklistRun || checklistRun.status === "FAILED";
   const checklistUnavailableReason =
-    isWorkspaceLoading
+    isWorkspaceLoading || isChecklistWorkspaceLoading
       ? "Loading latest checklist status and cited findings."
       : pollError
         ? "Could not load latest checklist status. Refresh before running the checklist."
@@ -878,42 +1081,17 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
             ? "This document has no indexed passages yet. Retry processing to build retrieval context."
             : null;
 
-  const refreshDocument = useCallback(async (options: { includeContent?: boolean; signal?: AbortSignal } = {}): Promise<void> => {
-    const response = await fetch(`/api/documents/${document.id}${options.includeContent === false ? "?view=summary" : ""}`, {
+  const refreshDocumentStatus = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<void> => {
+    const response = await fetch(`/api/documents/${document.id}/processing-status`, {
       method: "GET",
       cache: "no-store",
       signal: options.signal
     });
     const payload: unknown = await response.json();
 
-    if (response.ok && isApiSuccessResponse<DocumentDetails>(payload, isDocumentDetails)) {
+    if (response.ok && isApiSuccessResponse<DocumentWorkspaceStatus>(payload, isDocumentWorkspaceStatus)) {
       startTransition(() => {
-        setDocument((currentDocument) => {
-          if (payload.data.contentLoaded === false && currentDocument.contentLoaded === true) {
-            return {
-              ...payload.data,
-              rawText: currentDocument.rawText,
-              contentLoaded: true,
-              extraction: payload.data.extraction && currentDocument.extraction
-                ? {
-                    ...payload.data.extraction,
-                    fields: currentDocument.extraction.fields
-                  }
-                : payload.data.extraction
-            };
-          }
-
-          return payload.data;
-        });
-        setMessages(payload.data.recentMessages);
-        setSelectedItem((currentItem) => {
-          const refreshedFindings = payload.data.checklistRun?.findings ?? [];
-          if (refreshedFindings.length === 0) {
-            return currentItem;
-          }
-
-          return refreshedFindings.find((finding) => finding.id === currentItem?.id) ?? refreshedFindings[0] ?? null;
-        });
+        setDocument((currentDocument) => mergeDocumentWorkspaceStatus(currentDocument, payload.data));
         setIsWorkspaceLoading(false);
         setPollError(null);
       });
@@ -922,6 +1100,158 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
 
     throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not refresh document status.");
   }, [document.id]);
+
+  const refreshChecklistWorkspace = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<LatestChecklistRunWorkspaceResponse> => {
+    const searchParams = new URLSearchParams({
+      take: String(CHECKLIST_FINDING_PAGE_SIZE)
+    });
+    const response = await fetch(`/api/documents/${document.id}/checklist-runs/latest/workspace?${searchParams.toString()}`, {
+      method: "GET",
+      cache: "no-store",
+      signal: options.signal
+    });
+    const payload: unknown = await response.json();
+
+    if (response.ok && isApiSuccessResponse<LatestChecklistRunWorkspaceResponse>(payload, isLatestChecklistRunWorkspaceResponse)) {
+      startTransition(() => {
+        setChecklistRunSummary(payload.data.run);
+        if (!payload.data.run || !payload.data.findings) {
+          setChecklistFindings([]);
+          setChecklistFindingsLoaded(true);
+          setChecklistFindingsNextCursor(null);
+          setHasMoreChecklistFindings(false);
+          setSelectedItem(null);
+          setPollError(null);
+          return;
+        }
+
+        const findings = payload.data.findings.findings;
+        setChecklistFindings(findings);
+        setChecklistFindingsLoaded(true);
+        setChecklistFindingsNextCursor(payload.data.findings.nextCursor);
+        setHasMoreChecklistFindings(payload.data.findings.hasMore);
+        setSelectedItem((currentItem) => {
+          if (!currentItem) {
+            return null;
+          }
+
+          return findings.find((finding) => finding.id === currentItem.id) ?? null;
+        });
+        setPollError(null);
+      });
+      return payload.data;
+    }
+
+    throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load checklist workspace.");
+  }, [document.id]);
+
+  const loadChecklistFindings = useCallback(async (options: {
+    runId: string;
+    cursor?: string | null;
+    append?: boolean;
+    signal?: AbortSignal;
+  }): Promise<void> => {
+    const searchParams = new URLSearchParams({
+      take: String(CHECKLIST_FINDING_PAGE_SIZE)
+    });
+    if (options.cursor) {
+      searchParams.set("cursor", options.cursor);
+    }
+
+    setIsLoadingChecklistFindings(true);
+    try {
+      const response = await fetch(`/api/documents/${document.id}/checklist-runs/${options.runId}/findings?${searchParams.toString()}`, {
+        method: "GET",
+        cache: "no-store",
+        signal: options.signal
+      });
+      const payload: unknown = await response.json();
+
+      if (response.ok && isApiSuccessResponse<ChecklistFindingListResponse>(payload, isChecklistFindingListResponse)) {
+        startTransition(() => {
+          setChecklistFindings((currentFindings) => {
+            if (!options.append) {
+              return payload.data.findings;
+            }
+
+            const currentIds = new Set(currentFindings.map((finding) => finding.id));
+            return [
+              ...currentFindings,
+              ...payload.data.findings.filter((finding) => !currentIds.has(finding.id))
+            ];
+          });
+          setChecklistFindingsLoaded(true);
+          setChecklistFindingsNextCursor(payload.data.nextCursor);
+          setHasMoreChecklistFindings(payload.data.hasMore);
+          setSelectedItem((currentItem) => {
+            if (!currentItem) {
+              return null;
+            }
+
+            if (payload.data.findings.some((finding) => finding.id === currentItem.id)) {
+              return payload.data.findings.find((finding) => finding.id === currentItem.id) ?? currentItem;
+            }
+
+            return options.append ? currentItem : null;
+          });
+          setPollError(null);
+        });
+        return;
+      }
+
+      throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load checklist findings.");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+
+      setPollError(error instanceof Error ? error.message : "Could not load checklist findings.");
+      if (!options.append) {
+        setChecklistFindingsLoaded(true);
+      }
+    } finally {
+      setIsLoadingChecklistFindings(false);
+    }
+  }, [document.id]);
+
+  const loadFindingCitations = useCallback(async (findingId: string, options: { signal?: AbortSignal } = {}): Promise<void> => {
+    if (findingCitationsById[findingId]) {
+      setCitationError(null);
+      setLoadingCitationFindingId((currentFindingId) => (currentFindingId === findingId ? null : currentFindingId));
+      return;
+    }
+
+    setLoadingCitationFindingId(findingId);
+    setCitationError(null);
+    try {
+      const response = await fetch(`/api/documents/${document.id}/checklist-findings/${findingId}/citations`, {
+        method: "GET",
+        cache: "no-store",
+        signal: options.signal
+      });
+      const payload: unknown = await response.json();
+
+      if (response.ok && isApiSuccessResponse<ChecklistFindingCitationsResponse>(payload, isChecklistFindingCitationsResponse)) {
+        startTransition(() => {
+          setFindingCitationsById((currentCitations) => ({
+            ...currentCitations,
+            [findingId]: payload.data.citations
+          }));
+        });
+        return;
+      }
+
+      throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load citations.");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+
+      setCitationError(error instanceof Error ? error.message : "Could not load citations.");
+    } finally {
+      setLoadingCitationFindingId((currentFindingId) => (currentFindingId === findingId ? null : currentFindingId));
+    }
+  }, [document.id, findingCitationsById]);
 
   async function deleteCurrentDocument(): Promise<void> {
     const confirmed = window.confirm("Delete this document and all generated records? This cannot be undone.");
@@ -997,6 +1327,12 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
             recentMessages: [],
             checklistRun: null
           }));
+          setChecklistRunSummary(null);
+          setChecklistFindings([]);
+          setChecklistFindingsLoaded(true);
+          setChecklistFindingsNextCursor(null);
+          setHasMoreChecklistFindings(false);
+          setFindingCitationsById({});
           setMessages([]);
           setSelectedItem(null);
           setPollError(null);
@@ -1034,14 +1370,28 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
       const payload: unknown = await response.json();
 
       if (response.ok && isApiSuccessResponse<RunDocumentChecklistResponse>(payload, isRunDocumentChecklistResponse)) {
+        const runSummary = toChecklistRunSummary(payload.data.run);
+        const findingRows = payload.data.run.findings.map(toChecklistFindingListItem);
         startTransition(() => {
           setDocument((currentDocument) => ({
             ...currentDocument,
-            checklistRun: payload.data.run,
+            checklistRun: null,
             workspaceLoaded: true,
             updatedAt: payload.data.run.updatedAt
           }));
-          setSelectedItem(payload.data.run.findings[0] ?? null);
+          setChecklistRunSummary(runSummary);
+          setChecklistFindings(findingRows);
+          setChecklistFindingsLoaded(true);
+          setChecklistFindingsNextCursor(null);
+          setHasMoreChecklistFindings(false);
+          setFindingCitationsById(() => {
+            const citationsByFindingId: Record<string, ChecklistFindingCitation[]> = {};
+            for (const finding of payload.data.run.findings) {
+              citationsByFindingId[finding.id] = finding.citations;
+            }
+            return citationsByFindingId;
+          });
+          setSelectedItem(null);
         });
         toast.success(payload.data.reused ? "Checklist run already queued." : "Checklist run queued.");
         router.refresh();
@@ -1080,23 +1430,16 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
       const payload: unknown = await response.json();
 
       if (response.ok && isApiSuccessResponse<UpdateChecklistFindingReviewResponse>(payload, isUpdateChecklistFindingReviewResponse)) {
+        const updatedFinding = toChecklistFindingListItem(payload.data.finding);
         startTransition(() => {
-          setDocument((currentDocument) => {
-            if (!currentDocument.checklistRun) {
-              return currentDocument;
-            }
-
-            return {
-              ...currentDocument,
-              checklistRun: {
-                ...currentDocument.checklistRun,
-                findings: currentDocument.checklistRun.findings.map((finding) =>
-                  finding.id === payload.data.finding.id ? payload.data.finding : finding
-                )
-              }
-            };
-          });
-          setSelectedItem(payload.data.finding);
+          setChecklistFindings((currentFindings) =>
+            currentFindings.map((finding) => (finding.id === updatedFinding.id ? updatedFinding : finding))
+          );
+          setFindingCitationsById((currentCitations) => ({
+            ...currentCitations,
+            [updatedFinding.id]: payload.data.finding.citations
+          }));
+          setSelectedItem(updatedFinding);
           setReviewerNote(payload.data.finding.reviewerNote ?? "");
         });
         toast.success("Reviewer decision saved.");
@@ -1152,6 +1495,8 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     }
   }
 
+  const selectedFindingId = selectedItem?.id ?? null;
+
   useEffect(() => {
     if (!shouldShowChecklistStartProgress) {
       return undefined;
@@ -1167,15 +1512,54 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   }, [shouldShowChecklistStartProgress]);
 
   useEffect(() => {
-    if (initialDocument.workspaceLoaded !== false) {
+    const previousStatus = previousDocumentStatusRef.current;
+    previousDocumentStatusRef.current = document.status;
+
+    if (previousStatus !== "EXTRACTED" && document.status === "EXTRACTED") {
+      setChecklistFindingsLoaded(false);
+    }
+  }, [document.status]);
+
+  useEffect(() => {
+    if (initialDocument.workspaceLoaded !== false && checklistFindingsLoaded) {
+      return undefined;
+    }
+
+    const shouldLoadChecklistWorkspace = document.status === "EXTRACTED";
+    if (!shouldLoadChecklistWorkspace && initialDocument.workspaceLoaded !== false) {
       return undefined;
     }
 
     const abortController = new AbortController();
     let cancelled = false;
-    hasActivePollRequest.current = true;
 
-    void refreshDocument({ includeContent: false, signal: abortController.signal })
+    void (async () => {
+      if (!shouldLoadChecklistWorkspace) {
+        if (initialDocument.workspaceLoaded === false) {
+          await refreshDocumentStatus({ signal: abortController.signal });
+        }
+        setChecklistFindingsLoaded(true);
+        return;
+      }
+
+      if (initialDocument.workspaceLoaded === false) {
+        const statusHydration = refreshDocumentStatus({ signal: abortController.signal });
+        try {
+          await refreshChecklistWorkspace({ signal: abortController.signal });
+        } catch (error) {
+          await statusHydration.catch(() => undefined);
+          throw error;
+        }
+
+        if (!cancelled) {
+          setIsWorkspaceLoading(false);
+        }
+        await statusHydration;
+        return;
+      }
+
+      await refreshChecklistWorkspace({ signal: abortController.signal });
+    })()
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") {
           return;
@@ -1184,7 +1568,6 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
         setPollError(error instanceof Error ? error.message : "Could not load checklist findings.");
       })
       .finally(() => {
-        hasActivePollRequest.current = false;
         if (!cancelled) {
           setIsWorkspaceLoading(false);
         }
@@ -1193,55 +1576,76 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     return () => {
       cancelled = true;
       abortController.abort();
-      hasActivePollRequest.current = false;
     };
-  }, [initialDocument.workspaceLoaded, refreshDocument]);
+  }, [checklistFindingsLoaded, document.status, initialDocument.workspaceLoaded, refreshChecklistWorkspace, refreshDocumentStatus]);
+
+  useAdaptivePolling({
+    enabled: shouldPollDocumentStatus,
+    baseIntervalMs: DOCUMENT_POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: DOCUMENT_POLL_MAX_INTERVAL_MS,
+    resetKey: documentStatusPollResetKey,
+    poll: refreshDocumentStatus,
+    onError: (error: unknown) => {
+      setPollError(error instanceof Error ? error.message : "Could not refresh document status.");
+    }
+  });
+
+  useAdaptivePolling({
+    enabled: shouldPollChecklistRun && Boolean(checklistRun),
+    baseIntervalMs: DOCUMENT_POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: DOCUMENT_POLL_MAX_INTERVAL_MS,
+    resetKey: checklistRunPollResetKey,
+    poll: async ({ signal }) => {
+      await refreshChecklistWorkspace({ signal });
+    },
+    onError: (error: unknown) => {
+      setPollError(error instanceof Error ? error.message : "Could not refresh checklist run.");
+    }
+  });
 
   useEffect(() => {
-    if (!shouldPollDocumentSummary) {
+    if (!selectedFindingId) {
       return undefined;
     }
 
     const abortController = new AbortController();
-
-    const intervalId = window.setInterval(() => {
-      if (hasActivePollRequest.current) {
-        return;
-      }
-
-      hasActivePollRequest.current = true;
-      void refreshDocument({ includeContent: false, signal: abortController.signal })
-        .catch((error: unknown) => {
-          if (error instanceof DOMException && error.name === "AbortError") {
-            return;
-          }
-
-          setPollError(error instanceof Error ? error.message : "Could not refresh document status.");
-        })
-        .finally(() => {
-          hasActivePollRequest.current = false;
-        });
-    }, DOCUMENT_POLL_INTERVAL_MS);
+    queueMicrotask(() => {
+      void loadFindingCitations(selectedFindingId, { signal: abortController.signal });
+    });
 
     return () => {
-      window.clearInterval(intervalId);
       abortController.abort();
-      hasActivePollRequest.current = false;
     };
-  }, [refreshDocument, shouldPollDocumentSummary]);
+  }, [loadFindingCitations, selectedFindingId]);
 
   const filteredItems = useMemo(() => (
     activeFilter === "all" ? checklistFindings : checklistFindings.filter((item) => item.status === activeFilter)
   ), [activeFilter, checklistFindings]);
+  const isAwaitingChecklistFindings = !checklistFindingsLoaded
+    && checklistFindings.length === 0
+    && (
+      isLoadingChecklistFindings
+      || Boolean(checklistRun)
+      || (document.status === "EXTRACTED" && checklistUnavailableReason === null)
+    );
+  const shouldShowChecklistLoadingRows = !shouldShowChecklistStartProgress
+    && (isWorkspaceLoading || isChecklistWorkspaceLoading || isAwaitingChecklistFindings);
+  const shouldShowChecklistEmptyState = !isWorkspaceLoading
+    && !isChecklistWorkspaceLoading
+    && !shouldShowChecklistLoadingRows
+    && (checklistFindingsLoaded || shouldShowChecklistStartProgress || checklistFindings.length > 0)
+    && filteredItems.length === 0;
   const foundCount = getFilterCount(checklistFindings, "FOUND");
   const atRiskCount = getFilterCount(checklistFindings, "AT_RISK");
   const needsReviewCount = getFilterCount(checklistFindings, "NEEDS_REVIEW");
   const notFoundCount = getFilterCount(checklistFindings, "NOT_FOUND");
   const selectedId = selectedItem?.id ?? null;
+  const selectedCitations = selectedItem ? findingCitationsById[selectedItem.id] ?? [] : [];
+  const selectedCitationsLoaded = selectedItem ? Boolean(findingCitationsById[selectedItem.id]) : false;
+  const isSelectedCitationLoading = selectedItem ? loadingCitationFindingId === selectedItem.id : false;
   const savedTime = hasHydrated ? formatSavedTime(document.updatedAt) : "Saved";
   const documentStatus = processingState.message;
   const processingStatusMessage = pollError ?? processingState.message;
-  const checklistLabel = isWorkspaceLoading ? "Loading checklist" : checklistRun ? `${checklistRun.templateName} v${checklistRun.templateVersion}` : "No checklist run";
   const checklistStartStage = shouldShowChecklistStartProgress
     ? CHECKLIST_START_STAGES[getChecklistStartStageIndex(checklistStartElapsedMs)]
     : null;
@@ -1252,7 +1656,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const checklistSummary =
     checklistStartStage
       ? `${checklistStartStage.label}. ${checklistStartStage.description}`
-      : isWorkspaceLoading
+      : isWorkspaceLoading || isChecklistWorkspaceLoading
       ? "Loading verified checklist findings and citations."
       : checklistRun?.status === "FAILED"
       ? (checklistRun.failureReason ?? "Checklist run failed. Retry the checklist when processing is ready.")
@@ -1264,120 +1668,41 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const retryProcessingLabel = isRetrying ? "Re-running processing" : hasRunningProcessingStage && !isProcessingStale ? "Processing" : "Re-run processing";
   const checklistActionLabel = isRunningChecklist ? (isFailedChecklistRun ? "Retrying checklist" : "Running checklist") : isFailedChecklistRun ? "Retry checklist" : "Run checklist";
   const queueMessage = queueHealthMessage(initialQueueHealth, lastQueueMode);
+  const documentTitle = document.fileName;
+  const breadcrumbProject = document.project && !document.project.isImplicit ? document.project : null;
+  const projectHref = breadcrumbProject ? `/dashboard/projects/${encodeURIComponent(breadcrumbProject.id)}` : "/dashboard/documents";
 
   return (
-    <main className="codex-review-ui fixed inset-0 z-50 overflow-hidden bg-[#090a0d] text-[#eceef4]">
-      <div className="grid h-screen min-w-[1080px] grid-cols-[60px_232px_minmax(0,1fr)]">
-        <aside className="flex min-h-0 flex-col items-center border-r border-[#252832] bg-[#0c0d11] px-[14px] py-5">
-          <button
-            type="button"
-            aria-label="Workspace home"
-            onClick={() => router.push("/dashboard/documents")}
-            className="flex h-[31px] w-[31px] items-center justify-center rounded-[8px] bg-[#3f74ff] font-serif text-[17px] font-semibold text-white"
-          >
-            K
-          </button>
-
-          <nav className="mt-6 flex flex-1 flex-col items-center gap-4" aria-label="Primary">
-            {[
-              { label: "Review dashboard", icon: Grid2X2, active: true },
-              { label: "Documents", icon: Folder, active: false },
-              { label: "Automation", icon: Zap, active: false },
-              { label: "History", icon: History, active: false }
-            ].map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.label}
-                  type="button"
-                  aria-label={item.label}
-                  className={`flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
-                    item.active ? "bg-[#122348] text-[#4b7cff]" : "text-[#8b909c] hover:bg-[#171920] hover:text-[#d7d9df]"
-                  }`}
-                >
-                  <Icon className="h-[17px] w-[17px]" aria-hidden="true" />
-                </button>
-              );
-            })}
-          </nav>
-
-          <button
-            type="button"
-            aria-label="Settings"
-            className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[#8b909c] hover:bg-[#171920] hover:text-[#d7d9df]"
-          >
-            <MoreHorizontal className="h-[17px] w-[17px]" aria-hidden="true" />
-          </button>
-        </aside>
-
-        <aside className="min-h-0 border-r border-[#252832] bg-[#090a0d] px-4 py-[22px]">
-          <label className="relative block">
-            <span className="sr-only">Search documents</span>
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#767b87]" aria-hidden="true" />
-            <input
-              type="search"
-              placeholder="Search documents"
-              className="h-8 w-full rounded-[6px] border border-[#252832] bg-[#161820] pl-9 pr-3 text-[12px] text-[#dfe2ea] outline-none placeholder:text-[#80838d] focus:border-[#3e73ff] focus:ring-1 focus:ring-[#3e73ff]"
-            />
-          </label>
-
-          <nav className="mt-5 space-y-6 text-[13px]" aria-label="Documents">
-            <section>
-              <p className="mb-2 px-1 text-[10px] font-semibold uppercase tracking-[0.15em] text-[#656a75]">Current document</p>
-              <div className="space-y-1">
-                <button
-                  type="button"
-                  className="flex h-[31px] w-full items-center gap-2 rounded-[6px] bg-[#122044] px-2 text-left font-medium text-[#eef1f8]"
-                  aria-current="page"
-                >
-                  <FileText className="h-3.5 w-3.5 shrink-0 text-[#4c7dff]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{document.fileName}</span>
-                </button>
-              </div>
-            </section>
-
-            <section>
-              <p className="mb-2 px-1 text-[10px] font-semibold uppercase tracking-[0.15em] text-[#656a75]">Status</p>
-              <div className="space-y-1">
-                <div className="flex h-[31px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[#a0a4ad]">
-                  <Clock3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{documentStatus}</span>
-                  <span className="text-[10px] text-[#666b76]">{savedTime.replace("Saved ", "")}</span>
-                </div>
-                {document.status === "PROCESSING" && indexingProgress.totalChunks > 0 ? (
-                  <div className="px-2 font-mono text-[10px] leading-4 text-[#7f9cff]">
-                    {indexingProgressText}
-                  </div>
-                ) : null}
-              </div>
-            </section>
-
-            <section>
-              <p className="mb-3 px-1 text-[10px] font-semibold uppercase tracking-[0.15em] text-[#656a75]">Checklist</p>
-              <div className="space-y-1">
-                <div className="flex h-[31px] w-full items-center gap-2 rounded-[6px] px-2 text-[#a0a4ad]">
-                  <Grid2X2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{checklistLabel}</span>
-                </div>
-              </div>
-            </section>
-          </nav>
-        </aside>
-
+    <main className="codex-review-ui h-screen min-w-[1080px] overflow-hidden bg-[#090a0d] text-[#eceef4]">
+      <div className="grid h-full min-w-0 grid-cols-1">
         <section className="flex min-h-0 min-w-0 flex-col bg-[#0d0e12]">
-          <header className="flex h-[70px] shrink-0 items-center justify-between border-b border-[#252832] px-6">
+          <header className="flex h-[70px] shrink-0 items-center justify-between gap-6 border-b border-[#252832] px-6">
             <div className="min-w-0">
-              <p className="text-[11px] leading-4 text-[#626772]">Document workspace</p>
-              <div className="mt-0.5 flex items-center gap-2">
-                <FileText className="h-4 w-4 shrink-0 text-[#c5c9d2]" aria-hidden="true" />
-                <h1 className="truncate text-[15px] font-semibold leading-5 text-[#f2f3f6]">
-                  {document.fileName}
-                </h1>
-                <span className="ml-3 hidden rounded-full border border-[#2a2d36] bg-[#1a1b22] px-3 py-1 text-[11px] text-[#b2b6c0] xl:inline">
-                  {checklistLabel}
-                </span>
-                <span className="hidden text-[11px] text-[#626772] xl:inline">{savedTime}</span>
-              </div>
+              {breadcrumbProject ? (
+                <nav className="flex min-w-0 items-center gap-3 text-[14px] leading-5" aria-label="Document breadcrumb">
+                  <Link
+                    href={projectHref}
+                    className="max-w-[280px] shrink-0 truncate font-semibold uppercase text-[#f2f3f6] transition hover:text-white focus:outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-[#477aff]"
+                    title={`Back to ${breadcrumbProject.name}`}
+                  >
+                    {breadcrumbProject.name}
+                  </Link>
+                  <span className="shrink-0 text-[#626772]" aria-hidden="true">/</span>
+                  <h1 className="min-w-0 truncate font-medium text-[#f2f3f6]">
+                    {documentTitle}
+                  </h1>
+                  <span className="hidden h-1 w-1 shrink-0 rounded-full bg-[#3f4450] xl:inline-block" aria-hidden="true" />
+                  <span className="hidden shrink-0 text-[11px] text-[#626772] xl:inline">{savedTime}</span>
+                </nav>
+              ) : (
+                <div className="flex min-w-0 items-center gap-3 text-[14px] leading-5">
+                  <h1 className="min-w-0 truncate font-medium text-[#f2f3f6]">
+                    {documentTitle}
+                  </h1>
+                  <span className="hidden h-1 w-1 shrink-0 rounded-full bg-[#3f4450] xl:inline-block" aria-hidden="true" />
+                  <span className="hidden shrink-0 text-[11px] text-[#626772] xl:inline">{savedTime}</span>
+                </div>
+              )}
             </div>
 
             <div className="flex shrink-0 items-center gap-3">
@@ -1547,7 +1872,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
                     </tr>
                   </thead>
                   <tbody>
-                    {isWorkspaceLoading ? <ChecklistLoadingRows /> : filteredItems.map((item) => (
+                    {shouldShowChecklistLoadingRows ? <ChecklistLoadingRows /> : filteredItems.map((item) => (
                       <tr
                         key={item.id}
                         className={`h-[60px] cursor-pointer border-b border-[#242733] transition last:border-b-0 hover:bg-[#171b25] ${
@@ -1578,7 +1903,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
                         </td>
                       </tr>
                     ))}
-                    {!isWorkspaceLoading && filteredItems.length === 0 ? (
+                    {shouldShowChecklistEmptyState ? (
                       <tr>
                         <td colSpan={5} className="px-4 py-24 text-center">
                           <div className="mx-auto flex max-w-[420px] flex-col items-center">
@@ -1606,6 +1931,23 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
                   </tbody>
                 </table>
               </section>
+              {checklistRun && hasMoreChecklistFindings ? (
+                <div className="mt-3 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={isLoadingChecklistFindings}
+                    onClick={() => void loadChecklistFindings({
+                      runId: checklistRun.id,
+                      cursor: checklistFindingsNextCursor,
+                      append: true
+                    })}
+                    className="inline-flex h-8 items-center gap-2 rounded-[6px] border border-[#2a2d36] bg-[#15161d] px-3 text-[12px] font-medium text-[#f0f1f5] hover:bg-[#1b1d25] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {isLoadingChecklistFindings ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                    Load more findings
+                  </button>
+                </div>
+              ) : null}
 
               <section className="sr-only" aria-label="Grounded question panel">
                 {askError ? <p>{askError}</p> : null}
@@ -1640,7 +1982,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
             </div>
 
             {selectedItem ? (
-              <aside aria-label="Finding details" className="flex min-h-0 flex-col border-l border-[#282b34] bg-[#14151a]">
+              <aside aria-label="Finding details" className="flex min-h-0 flex-col border-l border-[#282b34] bg-[#f8f7f5]">
                 <div className="flex h-[71px] shrink-0 items-center justify-between border-b border-[#282b34] px-[18px]">
                   <div>
                     <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#696e79]">Checklist item {formatFindingNumber(selectedItem.questionPosition)}</p>
@@ -1668,9 +2010,17 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
 
                   <section className="mt-6">
                     <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#696e79]">Cited evidence</p>
-                    {selectedItem.citations.length > 0 ? (
+                    {isSelectedCitationLoading && !selectedCitationsLoaded ? (
+                      <p className="mt-3 rounded-[5px] bg-[#181a20] px-4 py-3 text-[12px] leading-5 text-[#858a95]">
+                        Loading cited evidence.
+                      </p>
+                    ) : citationError ? (
+                      <p className="mt-3 rounded-[5px] bg-[#2a171a] px-4 py-3 text-[12px] leading-5 text-[#ff9ca6]">
+                        {citationError}
+                      </p>
+                    ) : selectedCitations.length > 0 ? (
                       <div className="mt-3 space-y-4">
-                        {selectedItem.citations.map((citation) => (
+                        {selectedCitations.map((citation) => (
                           <div key={citation.id}>
                             <blockquote className="border-l-2 border-[#3f73ff] bg-[#181a20] px-4 py-3 text-[13px] italic leading-[1.6] text-[#aeb2bc]">
                               &quot;{citation.quotedText}&quot;
@@ -1686,7 +2036,9 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
                       <p className="mt-3 rounded-[5px] bg-[#181a20] px-4 py-3 text-[12px] leading-5 text-[#858a95]">
                         {selectedItem.executionStatus === "FAILED"
                           ? "No citation is trusted for this finding because this checklist item failed before a validated result could be produced."
-                          : "No citation is trusted for this finding because no quote resolved to an owned document chunk."}
+                          : selectedItem.citationCount > 0
+                            ? "Citation details are not available yet. Try selecting this finding again."
+                            : "No citation is trusted for this finding because no quote resolved to an owned document chunk."}
                       </p>
                     )}
                     {selectedItem.qualityIssues.length > 0 || selectedItem.evidenceMissing ? (
@@ -1710,7 +2062,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
                     <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#696e79]">Audit trail</p>
                     <ol className="mt-3 space-y-2 font-mono text-[11px] leading-4 text-[#6f747e]">
                       <li><span className="mr-6 text-[#a1a5ad]">{formatClockTime(checklistRun?.startedAt ?? null)}</span>Checklist run started</li>
-                      <li><span className="mr-6 text-[#a1a5ad]">{formatClockTime(selectedItem.createdAt)}</span>Finding persisted with {selectedItem.citations.length} verified citations</li>
+                      <li><span className="mr-6 text-[#a1a5ad]">{formatClockTime(selectedItem.createdAt)}</span>Finding persisted with {selectedItem.verifiedCitationCount} verified citations</li>
                       <li><span className="mr-6 text-[#a1a5ad]">{formatClockTime(selectedItem.reviewedAt)}</span>{selectedItem.reviewerStatus === "PENDING" ? "Awaiting reviewer decision" : `Reviewer marked ${selectedItem.reviewerStatus.toLowerCase().replace("_", " ")}`}</li>
                     </ol>
                   </section>

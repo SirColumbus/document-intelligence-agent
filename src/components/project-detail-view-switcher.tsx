@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
+import { prefetchProjectMatrixData } from "@/lib/client/project-matrix-cache";
 
 export type ProjectDetailView = "home" | "matrix";
 
@@ -100,8 +101,18 @@ export function ProjectHeaderNavigation({ activeView: initialView, projectId }: 
       return;
     }
 
+    if (view === "matrix") {
+      prefetchProjectMatrixData(projectId);
+    }
+
     updateProjectViewUrl(projectId, view);
     emitProjectViewChange(view);
+  }
+
+  function warmView(view: ProjectDetailView): void {
+    if (view === "matrix") {
+      prefetchProjectMatrixData(projectId);
+    }
   }
 
   return (
@@ -114,7 +125,10 @@ export function ProjectHeaderNavigation({ activeView: initialView, projectId }: 
             key={item.value}
             type="button"
             aria-current={current ? "page" : undefined}
+            onFocus={() => warmView(item.value)}
             onClick={() => selectView(item.value)}
+            onPointerDown={() => warmView(item.value)}
+            onPointerEnter={() => warmView(item.value)}
             className={`font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#777] ${
               current ? "text-[#171717]" : "text-[#8a8a8a] hover:text-[#4c4c49]"
             }`}
@@ -129,8 +143,45 @@ export function ProjectHeaderNavigation({ activeView: initialView, projectId }: 
 
 export function ProjectViewPanels({ home, initialView, matrix }: ProjectViewPanelsProps): JSX.Element {
   const activeView = useProjectDetailView(initialView);
+  const [mountedViews, setMountedViews] = useState<ProjectDetailView[]>([initialView]);
 
-  return <>{activeView === "matrix" ? matrix : home}</>;
+  useEffect(() => {
+    function rememberView(view: ProjectDetailView): void {
+      setMountedViews((current) => current.includes(view) ? current : [...current, view]);
+    }
+
+    function rememberProjectViewEvent(event: Event): void {
+      if (isProjectViewChangeEvent(event)) {
+        rememberView(event.detail.view);
+      }
+    }
+
+    function rememberHistoryView(): void {
+      rememberView(readViewFromLocation());
+    }
+
+    window.addEventListener("popstate", rememberHistoryView);
+    window.addEventListener(PROJECT_VIEW_CHANGE_EVENT, rememberProjectViewEvent);
+    return () => {
+      window.removeEventListener("popstate", rememberHistoryView);
+      window.removeEventListener(PROJECT_VIEW_CHANGE_EVENT, rememberProjectViewEvent);
+    };
+  }, []);
+
+  return (
+    <>
+      {mountedViews.includes("home") ? (
+        <div hidden={activeView !== "home"}>
+          {home}
+        </div>
+      ) : null}
+      {mountedViews.includes("matrix") ? (
+        <div hidden={activeView !== "matrix"}>
+          {matrix}
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 export function ProjectViewLayout({ initialView, main, side }: ProjectViewLayoutProps): JSX.Element {

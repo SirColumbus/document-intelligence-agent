@@ -24,20 +24,19 @@ export default function DocumentsLoading(): JSX.Element {
 
         <section className="mt-[31px] overflow-hidden">
           <div className="min-w-[980px]">
-            <div className="grid grid-cols-[40px_180px_minmax(0,1fr)_160px_170px_120px_150px_160px_64px] border-b border-[#efefef] px-3 py-3">
-              {["select", "id", "name", "project", "type", "status", "created", "updated", "actions"].map((heading) => (
+            <div className="grid grid-cols-[40px_180px_minmax(0,1fr)_160px_170px_120px_160px_64px] border-b border-[#efefef] px-3 py-3">
+              {["select", "id", "name", "project", "type", "status", "updated", "actions"].map((heading) => (
                 <SkeletonBlock key={heading} className="h-4 w-20" />
               ))}
             </div>
             {["one", "two", "three", "four", "five", "six"].map((row) => (
-              <div key={row} className="grid grid-cols-[40px_180px_minmax(0,1fr)_160px_170px_120px_150px_160px_64px] border-b border-[#f2f2f2] px-3 py-4">
+              <div key={row} className="grid grid-cols-[40px_180px_minmax(0,1fr)_160px_170px_120px_160px_64px] border-b border-[#f2f2f2] px-3 py-4">
                 <SkeletonBlock className="h-4 w-4" />
                 <SkeletonBlock className="h-4 w-24" />
                 <SkeletonBlock className="h-4 w-56" />
                 <SkeletonBlock className="h-4 w-24" />
                 <SkeletonBlock className="h-4 w-28" />
                 <SkeletonBlock className="h-5 w-20 rounded-full" />
-                <SkeletonBlock className="h-4 w-24" />
                 <SkeletonBlock className="h-4 w-24" />
                 <SkeletonBlock className="h-4 w-8" />
               </div>

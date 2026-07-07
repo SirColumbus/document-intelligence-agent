@@ -12,11 +12,32 @@ import {
   SUPABASE_REFRESH_TOKEN_COOKIE
 } from "@/lib/auth/session-cookies";
 import { signAppAuthSession, type AppAuthSessionUser } from "@/lib/auth/app-session";
+import { isSupabaseAuthUnavailableError } from "@/lib/auth/supabase-errors";
 import { AppError, authNotConfigured, authProviderUnavailable, badRequest, toApiError, unauthorized } from "@/lib/api-error";
 import { getOptionalSupabasePublicConfig, getOptionalTrustedAuthHeaderSecret } from "@/lib/env";
 import { logServerError } from "@/lib/server/logger";
 
 export const dynamic = "force-dynamic";
+
+type SupabaseSessionSyncUser = {
+  id: string;
+  email?: string;
+  user_metadata?: unknown;
+};
+type SupabaseGetUserResult = {
+  data: {
+    user: SupabaseSessionSyncUser | null;
+  };
+  error: unknown;
+};
+type SupabaseAuthClient = {
+  auth: {
+    getUser: (accessToken: string) => Promise<SupabaseGetUserResult>;
+  };
+};
+
+const SESSION_SYNC_MAX_AUTH_ATTEMPTS = 3;
+const SESSION_SYNC_RETRY_DELAYS_MS = [0, 100] as const;
 
 const sessionSchema = z.object({
   accessToken: z.string().min(1),
@@ -56,6 +77,43 @@ function toAppAuthSessionUser(user: { id: string; email?: string; user_metadata?
   };
 }
 
+function waitForRetry(delayMs: number): Promise<void> {
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    setTimeout(resolve, delayMs);
+  });
+}
+
+async function getSupabaseUserForSessionSync(
+  client: SupabaseAuthClient,
+  accessToken: string
+): Promise<SupabaseGetUserResult> {
+  let unavailableError: unknown = null;
+
+  for (let attempt = 0; attempt < SESSION_SYNC_MAX_AUTH_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      await waitForRetry(SESSION_SYNC_RETRY_DELAYS_MS[attempt - 1] ?? 0);
+    }
+
+    try {
+      const result = await client.auth.getUser(accessToken);
+      if (!isSupabaseAuthUnavailableError(result.error)) {
+        return result;
+      }
+
+      unavailableError = result.error;
+    } catch (error) {
+      unavailableError = error;
+    }
+  }
+
+  logServerError("Supabase auth provider unavailable during session sync.", unavailableError);
+  throw authProviderUnavailable();
+}
+
 export async function POST(request: Request): Promise<NextResponse<{ ok: true } | ReturnType<typeof toApiError>["body"]>> {
   try {
     const config = getOptionalSupabasePublicConfig();
@@ -75,10 +133,7 @@ export async function POST(request: Request): Promise<NextResponse<{ ok: true } 
       }
     });
 
-    const { data, error } = await client.auth.getUser(parsed.data.accessToken).catch((error: unknown) => {
-      logServerError("Supabase auth provider unavailable during session sync.", error);
-      throw authProviderUnavailable();
-    });
+    const { data, error } = await getSupabaseUserForSessionSync(client, parsed.data.accessToken);
     if (error || !data.user) {
       throw unauthorized();
     }

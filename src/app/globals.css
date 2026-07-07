@@ -505,11 +505,11 @@ nextjs-portal {
 .codex-review-ui aside[aria-label="Finding details"],
 .codex-review-ui aside[aria-label="Finding details"] > div:first-child,
 .codex-review-ui aside[aria-label="Finding details"] > div:last-child {
-  background-color: #fbfbfa !important;
+  background-color: #f8f7f5 !important;
 }
 
 .codex-review-ui aside[aria-label="Finding details"] > div:nth-child(2) {
-  background-color: #ffffff !important;
+  background-color: #f8f7f5 !important;
 }
 
 .codex-review-ui aside[aria-label="Finding details"] > div:nth-child(2) section {

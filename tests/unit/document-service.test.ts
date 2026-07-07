@@ -1,3 +1,4 @@
+import { Buffer } from "buffer";
 import { AppError } from "@/lib/api-error";
 import { getPrisma } from "@/lib/server/prisma";
 import {
@@ -15,11 +16,16 @@ import {
   findDocumentByUploadRequestId,
   getDocumentDashboardSummary,
   getDashboardDocumentOverview,
+  getOwnedChecklistFindingCitations,
   getOwnedDocument,
+  getOwnedLatestChecklistRunSummary,
+  getOwnedLatestChecklistRunWorkspace,
   getOwnedDocumentWorkspaceShell,
   getOwnedDocumentWorkspaceSummary,
+  listOwnedChecklistRunFindings,
   isRetryableStaleProcessingDocument,
   initializeDocumentProcessingStages,
+  listDocumentTableSummariesForUser,
   listRecoverableDocumentProcessingRuns,
   listDocumentSummariesForUser,
   listProjectDocumentSummariesForUser,
@@ -46,6 +52,17 @@ jest.mock("@/lib/server/prisma", () => ({
 }));
 
 const getPrismaMock = getPrisma as jest.MockedFunction<typeof getPrisma>;
+
+function encodeDocumentListCursorForTest(id: string, createdAt: Date): string {
+  return Buffer.from(
+    JSON.stringify({
+      v: 1,
+      createdAt: createdAt.toISOString(),
+      id
+    }),
+    "utf8"
+  ).toString("base64url");
+}
 
 type SummaryRecord = {
   id: string;
@@ -757,6 +774,8 @@ describe("documentService", () => {
       const createdFrom = new Date("2026-06-01T00:00:00.000Z");
       const documentFindManyMock = jest.fn().mockReturnValue([buildSummaryRecord()]);
       const documentCountMock = jest.fn().mockReturnValue(12);
+      const projectDocumentFindManyMock = jest.fn().mockResolvedValue([]);
+      const documentProcessingStageFindManyMock = jest.fn().mockResolvedValue([]);
       const transactionMock = jest.fn(async (queries: unknown[]) => queries);
 
       getPrismaMock.mockReturnValue({
@@ -764,6 +783,12 @@ describe("documentService", () => {
         document: {
           findMany: documentFindManyMock,
           count: documentCountMock
+        },
+        projectDocument: {
+          findMany: projectDocumentFindManyMock
+        },
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
         }
       } as unknown as ReturnType<typeof getPrisma>);
 
@@ -857,6 +882,29 @@ describe("documentService", () => {
         skip: 50,
         take: 50
       });
+      expect(documentFindManyMock.mock.calls[0]?.[0].select).not.toHaveProperty("projectMemberships");
+      expect(documentFindManyMock.mock.calls[0]?.[0].select).not.toHaveProperty("processingStages");
+      expect(projectDocumentFindManyMock).toHaveBeenCalledWith({
+        where: {
+          userId: "user_123",
+          documentId: {
+            in: ["doc_123"]
+          },
+          project: {
+            userId: "user_123",
+            archivedAt: null
+          }
+        },
+        select: expect.objectContaining({
+          documentId: true,
+          project: expect.any(Object)
+        }),
+        orderBy: [
+          { documentId: "asc" },
+          { createdAt: "desc" }
+        ]
+      });
+      expect(documentProcessingStageFindManyMock).not.toHaveBeenCalled();
       expect(documentCountMock).toHaveBeenCalledWith({
         where: {
           userId: "user_123",
@@ -898,11 +946,19 @@ describe("documentService", () => {
     it("can skip the exact count query for list-page pagination", async () => {
       const documentFindManyMock = jest.fn().mockReturnValue([buildSummaryRecord(), buildSummaryRecord({ id: "doc_456" })]);
       const documentCountMock = jest.fn();
+      const projectDocumentFindManyMock = jest.fn().mockResolvedValue([]);
+      const documentProcessingStageFindManyMock = jest.fn().mockResolvedValue([]);
 
       getPrismaMock.mockReturnValue({
         document: {
           findMany: documentFindManyMock,
           count: documentCountMock
+        },
+        projectDocument: {
+          findMany: projectDocumentFindManyMock
+        },
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
         }
       } as unknown as ReturnType<typeof getPrisma>);
 
@@ -928,6 +984,87 @@ describe("documentService", () => {
         take: 2
       }));
       expect(documentCountMock).not.toHaveBeenCalled();
+    });
+
+    it("loads processing stages only for visible documents with active processing state", async () => {
+      const stageStartedAt = new Date(Date.now() - 60_000);
+      const stageHeartbeatAt = new Date(Date.now() - 30_000);
+      const processingRecord = buildSummaryRecord({
+        id: "doc_processing",
+        status: "PROCESSING",
+        processingRunId: "run_123"
+      });
+      const documentFindManyMock = jest.fn().mockReturnValue([processingRecord]);
+      const documentCountMock = jest.fn();
+      const projectDocumentFindManyMock = jest.fn().mockResolvedValue([]);
+      const documentProcessingStageFindManyMock = jest.fn().mockResolvedValue([
+        {
+          documentId: "doc_processing",
+          processingRunId: "run_123",
+          stage: "TEXT_EXTRACTION",
+          status: "RUNNING",
+          metrics: null,
+          failureReason: null,
+          startedAt: stageStartedAt,
+          completedAt: null,
+          failedAt: null,
+          heartbeatAt: stageHeartbeatAt,
+          updatedAt: stageHeartbeatAt
+        }
+      ]);
+
+      getPrismaMock.mockReturnValue({
+        document: {
+          findMany: documentFindManyMock,
+          count: documentCountMock
+        },
+        projectDocument: {
+          findMany: projectDocumentFindManyMock
+        },
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        listDocumentSummariesForUser("user_123", {
+          skip: 0,
+          take: 1,
+          includeTotalCount: false
+        })
+      ).resolves.toEqual({
+        totalCount: 1,
+        hasNextPage: false,
+        totalCountExact: true,
+        documents: [
+          expect.objectContaining({
+            id: "doc_processing",
+            processingState: expect.objectContaining({
+              currentStage: "TEXT_EXTRACTION",
+              stageStatus: "RUNNING",
+              message: "Extracting text"
+            })
+          })
+        ]
+      });
+
+      expect(documentProcessingStageFindManyMock).toHaveBeenCalledWith({
+        where: {
+          documentId: {
+            in: ["doc_processing"]
+          }
+        },
+        select: expect.objectContaining({
+          documentId: true,
+          stage: true,
+          status: true
+        }),
+        orderBy: [
+          { documentId: "asc" },
+          { updatedAt: "desc" },
+          { createdAt: "desc" }
+        ]
+      });
     });
 
     it("bounds invalid pagination inputs", async () => {
@@ -957,8 +1094,241 @@ describe("documentService", () => {
     });
   });
 
+  describe("listDocumentTableSummariesForUser", () => {
+    it("loads visible table rows with project labels in a single list query", async () => {
+      const queryRawMock = jest.fn().mockResolvedValue([
+        {
+          id: "doc_table",
+          fileName: "contract.pdf",
+          displayName: "Contract review",
+          description: null,
+          documentType: "CONTRACT",
+          status: "EXTRACTED",
+          createdAt: new Date("2026-06-17T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+          failureReason: null,
+          processingRunId: null,
+          projectId: "project_123",
+          projectName: "Credit Agreement"
+        }
+      ]);
+      const documentProcessingStageFindManyMock = jest.fn();
+
+      getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        listDocumentTableSummariesForUser("user_123", {
+          query: "contract",
+          createdFrom: new Date("2026-06-01T00:00:00.000Z"),
+          projectId: "project_123",
+          status: "EXTRACTED",
+          take: 12,
+          includeTotalCount: false
+        })
+      ).resolves.toEqual({
+        totalCount: 1,
+        hasPreviousPage: false,
+        hasNextPage: false,
+        totalCountExact: true,
+        previousCursor: null,
+        nextCursor: null,
+        documents: [
+          expect.objectContaining({
+            id: "doc_table",
+            project: expect.objectContaining({
+              id: "project_123",
+              name: "Credit Agreement"
+            }),
+            artifactCount: 0,
+            processingState: expect.objectContaining({
+              currentStage: "READY_FOR_CHECKLIST",
+              stageStatus: "COMPLETED"
+            })
+          })
+        ]
+      });
+
+      expect(queryRawMock).toHaveBeenCalledTimes(1);
+      expect(documentProcessingStageFindManyMock).not.toHaveBeenCalled();
+    });
+
+    it("loads processing stages for active table rows only", async () => {
+      const stageStartedAt = new Date(Date.now() - 60_000);
+      const stageHeartbeatAt = new Date(Date.now() - 30_000);
+      const queryRawMock = jest.fn().mockResolvedValue([
+        {
+          id: "doc_processing",
+          fileName: "processing.pdf",
+          displayName: "Processing document",
+          description: null,
+          documentType: "UNKNOWN",
+          status: "PROCESSING",
+          createdAt: new Date("2026-06-17T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+          failureReason: null,
+          processingRunId: "run_123",
+          projectId: null,
+          projectName: null
+        }
+      ]);
+      const documentProcessingStageFindManyMock = jest.fn().mockResolvedValue([
+        {
+          documentId: "doc_processing",
+          processingRunId: "run_123",
+          stage: "TEXT_EXTRACTION",
+          status: "RUNNING",
+          metrics: null,
+          failureReason: null,
+          startedAt: stageStartedAt,
+          completedAt: null,
+          failedAt: null,
+          heartbeatAt: stageHeartbeatAt,
+          updatedAt: stageHeartbeatAt
+        }
+      ]);
+
+      getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        listDocumentTableSummariesForUser("user_123", {
+          skip: 0,
+          take: 12,
+          includeTotalCount: false
+        })
+      ).resolves.toEqual({
+        totalCount: 1,
+        hasPreviousPage: false,
+        hasNextPage: false,
+        totalCountExact: true,
+        previousCursor: null,
+        nextCursor: null,
+        documents: [
+          expect.objectContaining({
+            id: "doc_processing",
+            processingState: expect.objectContaining({
+              currentStage: "TEXT_EXTRACTION",
+              stageStatus: "RUNNING",
+              message: "Extracting text"
+            })
+          })
+        ]
+      });
+
+      expect(documentProcessingStageFindManyMock).toHaveBeenCalledWith({
+        where: {
+          documentId: {
+            in: ["doc_processing"]
+          }
+        },
+        select: expect.objectContaining({
+          documentId: true,
+          stage: true,
+          status: true
+        }),
+        orderBy: [
+          { documentId: "asc" },
+          { updatedAt: "desc" },
+          { createdAt: "desc" }
+        ]
+      });
+    });
+
+    it("returns stable cursor metadata for previous-page table navigation", async () => {
+      const docAAt = new Date("2026-06-18T10:00:00.000Z");
+      const docBAt = new Date("2026-06-18T09:00:00.000Z");
+      const docCAt = new Date("2026-06-18T08:00:00.000Z");
+      const queryRawMock = jest.fn().mockResolvedValue([
+        {
+          id: "doc_c",
+          fileName: "c.pdf",
+          displayName: "Document C",
+          description: null,
+          documentType: "CONTRACT",
+          status: "EXTRACTED",
+          createdAt: docCAt,
+          updatedAt: docCAt,
+          failureReason: null,
+          processingRunId: null,
+          projectId: null,
+          projectName: null
+        },
+        {
+          id: "doc_b",
+          fileName: "b.pdf",
+          displayName: "Document B",
+          description: null,
+          documentType: "CONTRACT",
+          status: "EXTRACTED",
+          createdAt: docBAt,
+          updatedAt: docBAt,
+          failureReason: null,
+          processingRunId: null,
+          projectId: null,
+          projectName: null
+        },
+        {
+          id: "doc_a",
+          fileName: "a.pdf",
+          displayName: "Document A",
+          description: null,
+          documentType: "CONTRACT",
+          status: "EXTRACTED",
+          createdAt: docAAt,
+          updatedAt: docAAt,
+          failureReason: null,
+          processingRunId: null,
+          projectId: null,
+          projectName: null
+        }
+      ]);
+      const documentProcessingStageFindManyMock = jest.fn();
+
+      getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
+        documentProcessingStage: {
+          findMany: documentProcessingStageFindManyMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        listDocumentTableSummariesForUser("user_123", {
+          before: encodeDocumentListCursorForTest("doc_d", new Date("2026-06-18T07:00:00.000Z")),
+          take: 2,
+          includeTotalCount: false
+        })
+      ).resolves.toEqual({
+        totalCount: 3,
+        hasPreviousPage: true,
+        hasNextPage: true,
+        totalCountExact: false,
+        previousCursor: encodeDocumentListCursorForTest("doc_b", docBAt),
+        nextCursor: encodeDocumentListCursorForTest("doc_c", docCAt),
+        documents: [
+          expect.objectContaining({
+            id: "doc_b"
+          }),
+          expect.objectContaining({
+            id: "doc_c"
+          })
+        ]
+      });
+
+      expect(documentProcessingStageFindManyMock).not.toHaveBeenCalled();
+    });
+  });
+
   describe("listProjectDocumentSummariesForUser", () => {
-    it("loads project document navigation rows without processing-stage relations", async () => {
+    it("loads project document navigation rows with checklist readiness state", async () => {
       const projectDocumentFindManyMock = jest.fn().mockReturnValue([
         {
           document: {
@@ -966,15 +1336,24 @@ describe("documentService", () => {
             fileName: "project-contract.pdf",
             displayName: "Project contract",
             status: "PROCESSING",
+            failureReason: null,
+            pageCount: null,
+            processingRunId: null,
+            processingStages: [],
+            _count: {
+              chunks: 3
+            },
             updatedAt: new Date("2026-06-23T18:00:00.000Z")
           }
         }
       ]);
       const projectDocumentCountMock = jest.fn().mockReturnValue(1);
       const transactionMock = jest.fn(async (queries: unknown[]) => queries);
+      const queryRawMock = jest.fn().mockResolvedValue([{ documentId: "doc_project", indexedChunkCount: 0 }]);
 
       getPrismaMock.mockReturnValue({
         $transaction: transactionMock,
+        $queryRaw: queryRawMock,
         projectDocument: {
           findMany: projectDocumentFindManyMock,
           count: projectDocumentCountMock
@@ -996,6 +1375,17 @@ describe("documentService", () => {
             fileName: "project-contract.pdf",
             displayName: "Project contract",
             status: "PROCESSING",
+            processingState: expect.objectContaining({
+              currentStage: "TEXT_EXTRACTION",
+              stageStatus: "RUNNING",
+              progress: {
+                totalChunks: 3,
+                indexedChunks: 0,
+                pageCount: null,
+                percent: 0
+              },
+              message: "Extracting text"
+            }),
             updatedAt: "2026-06-23T18:00:00.000Z"
           }
         ]
@@ -1021,7 +1411,16 @@ describe("documentService", () => {
               fileName: true,
               displayName: true,
               status: true,
-              updatedAt: true
+              updatedAt: true,
+              failureReason: true,
+              pageCount: true,
+              processingRunId: true,
+              processingStages: expect.any(Object),
+              _count: {
+                select: {
+                  chunks: true
+                }
+              }
             }
           }
         },
@@ -1029,8 +1428,6 @@ describe("documentService", () => {
         skip: 0,
         take: 100
       });
-      expect(projectDocumentFindManyMock.mock.calls[0]?.[0].select.document.select).not.toHaveProperty("processingStages");
-      expect(projectDocumentFindManyMock.mock.calls[0]?.[0].select.document.select).not.toHaveProperty("_count");
       expect(projectDocumentCountMock).toHaveBeenCalledWith({
         where: {
           userId: "user_123",
@@ -1055,6 +1452,13 @@ describe("documentService", () => {
             fileName: "project-contract.pdf",
             displayName: "Project contract",
             status: "PROCESSING",
+            failureReason: null,
+            pageCount: null,
+            processingRunId: null,
+            processingStages: [],
+            _count: {
+              chunks: 1
+            },
             updatedAt: new Date("2026-06-23T18:00:00.000Z")
           }
         },
@@ -1064,13 +1468,22 @@ describe("documentService", () => {
             fileName: "next-contract.pdf",
             displayName: "Next contract",
             status: "PENDING",
+            failureReason: null,
+            pageCount: null,
+            processingRunId: null,
+            processingStages: [],
+            _count: {
+              chunks: 0
+            },
             updatedAt: new Date("2026-06-24T18:00:00.000Z")
           }
         }
       ]);
       const projectDocumentCountMock = jest.fn();
+      const queryRawMock = jest.fn().mockResolvedValue([{ documentId: "doc_project", indexedChunkCount: 0 }]);
 
       getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
         projectDocument: {
           findMany: projectDocumentFindManyMock,
           count: projectDocumentCountMock
@@ -1092,6 +1505,17 @@ describe("documentService", () => {
             fileName: "project-contract.pdf",
             displayName: "Project contract",
             status: "PROCESSING",
+            processingState: expect.objectContaining({
+              currentStage: "TEXT_EXTRACTION",
+              stageStatus: "RUNNING",
+              progress: {
+                totalChunks: 1,
+                indexedChunks: 0,
+                pageCount: null,
+                percent: 0
+              },
+              message: "Extracting text"
+            }),
             updatedAt: "2026-06-23T18:00:00.000Z"
           }
         ]
@@ -1394,6 +1818,7 @@ describe("documentService", () => {
         fileName: "contract.pdf",
         displayName: "Contract review",
         description: null,
+        projectMemberships: [],
         mimeType: "application/pdf",
         sizeBytes: 1024,
         documentType: "CONTRACT",
@@ -1436,6 +1861,52 @@ describe("documentService", () => {
       expect(documentFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("checklistRuns");
       expect(documentFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("rawText");
     });
+
+    it("can skip the raw indexed chunk fallback for fast initial navigation shells", async () => {
+      const documentFindFirstMock = jest.fn().mockResolvedValue({
+        id: "doc_123",
+        fileName: "contract.pdf",
+        displayName: "Contract review",
+        description: null,
+        projectMemberships: [],
+        mimeType: "application/pdf",
+        sizeBytes: 1024,
+        documentType: "CONTRACT",
+        status: "EXTRACTED",
+        processingRunId: null,
+        pageCount: 12,
+        failureReason: null,
+        processingStages: [],
+        createdAt: new Date("2026-06-17T00:00:00.000Z"),
+        updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+        extraction: null,
+        artifacts: [],
+        _count: {
+          chunks: 129
+        }
+      });
+      const queryRawMock = jest.fn();
+
+      getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
+        document: {
+          findFirst: documentFindFirstMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(getOwnedDocumentWorkspaceShell("doc_123", "user_123", {
+        allowIndexedChunkCountFallback: false
+      })).resolves.toMatchObject({
+        id: "doc_123",
+        contentLoaded: false,
+        workspaceLoaded: false,
+        indexingProgress: {
+          totalChunks: 129,
+          indexedChunks: 129
+        }
+      });
+      expect(queryRawMock).not.toHaveBeenCalled();
+    });
   });
 
   describe("getOwnedDocumentWorkspaceSummary", () => {
@@ -1445,6 +1916,7 @@ describe("documentService", () => {
         fileName: "contract.pdf",
         displayName: "Contract review",
         description: null,
+        projectMemberships: [],
         mimeType: "application/pdf",
         sizeBytes: 1024,
         documentType: "CONTRACT",
@@ -1509,6 +1981,7 @@ describe("documentService", () => {
         }
       }));
       expect(documentFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("conversations");
+      expect(documentFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("checklistRuns");
       expect(documentFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("rawText");
       expect(queryRawMock).not.toHaveBeenCalled();
     });
@@ -1520,6 +1993,7 @@ describe("documentService", () => {
         fileName: "contract.pdf",
         displayName: "Contract review",
         description: null,
+        projectMemberships: [],
         mimeType: "application/pdf",
         sizeBytes: 1024,
         documentType: "CONTRACT",
@@ -1588,6 +2062,424 @@ describe("documentService", () => {
         }
       });
       expect(queryRawMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps initial workspace summaries off the raw indexed chunk count fallback", async () => {
+      const documentFindFirstMock = jest.fn().mockResolvedValue({
+        id: "doc_123",
+        fileName: "contract.pdf",
+        displayName: "Contract review",
+        description: null,
+        projectMemberships: [],
+        mimeType: "application/pdf",
+        sizeBytes: 1024,
+        documentType: "CONTRACT",
+        status: "EXTRACTED",
+        processingRunId: null,
+        pageCount: 12,
+        failureReason: null,
+        createdAt: new Date("2026-06-17T00:00:00.000Z"),
+        updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+        processingStages: [],
+        extraction: null,
+        artifacts: [],
+        _count: {
+          chunks: 129
+        }
+      });
+      const queryRawMock = jest.fn();
+
+      getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
+        document: {
+          findFirst: documentFindFirstMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(getOwnedDocumentWorkspaceSummary("doc_123", "user_123")).resolves.toMatchObject({
+        id: "doc_123",
+        workspaceLoaded: true,
+        chunkCount: 129,
+        indexingProgress: {
+          totalChunks: 129,
+          indexedChunks: 129
+        }
+      });
+      expect(queryRawMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("split document detail queries", () => {
+    it("loads latest checklist run summary without selecting findings", async () => {
+      const documentFindFirstMock = jest.fn().mockResolvedValue({ id: "doc_123" });
+      const checklistRunFindFirstMock = jest.fn().mockResolvedValue({
+        id: "run_123",
+        documentId: "doc_123",
+        userId: "user_123",
+        status: "COMPLETED",
+        failureReason: null,
+        totalQuestions: 2,
+        completedQuestions: 2,
+        verifiedFindingCount: 1,
+        missingEvidenceCount: 0,
+        citationSupportRate: 0.5,
+        averageConfidence: 0.8,
+        startedAt: new Date("2026-06-18T00:00:00.000Z"),
+        completedAt: new Date("2026-06-18T00:02:00.000Z"),
+        failedAt: null,
+        createdAt: new Date("2026-06-18T00:00:00.000Z"),
+        updatedAt: new Date("2026-06-18T00:02:00.000Z"),
+        template: {
+          id: "template_123",
+          key: "contract_review_standard",
+          name: "Contract Review - Standard",
+          version: 1
+        },
+        _count: {
+          findings: 2
+        }
+      });
+
+      getPrismaMock.mockReturnValue({
+        document: {
+          findFirst: documentFindFirstMock
+        },
+        checklistRun: {
+          findFirst: checklistRunFindFirstMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(getOwnedLatestChecklistRunSummary("doc_123", "user_123")).resolves.toMatchObject({
+        documentId: "doc_123",
+        run: {
+          id: "run_123",
+          findingCount: 2
+        }
+      });
+      expect(documentFindFirstMock).toHaveBeenCalledWith({
+        where: {
+          id: "doc_123",
+          userId: "user_123",
+          archivedAt: null
+        },
+        select: {
+          id: true
+        }
+      });
+      expect(checklistRunFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("findings");
+    });
+
+    it("loads latest checklist workspace with a bounded first findings page", async () => {
+      const documentFindFirstMock = jest.fn().mockResolvedValue({ id: "doc_123" });
+      const checklistRunFindFirstMock = jest.fn().mockResolvedValue({
+        id: "run_123",
+        documentId: "doc_123",
+        userId: "user_123",
+        status: "COMPLETED",
+        failureReason: null,
+        totalQuestions: 1,
+        completedQuestions: 1,
+        verifiedFindingCount: 1,
+        missingEvidenceCount: 0,
+        citationSupportRate: 1,
+        averageConfidence: 0.91,
+        startedAt: new Date("2026-06-18T00:00:00.000Z"),
+        completedAt: new Date("2026-06-18T00:02:00.000Z"),
+        failedAt: null,
+        createdAt: new Date("2026-06-18T00:00:00.000Z"),
+        updatedAt: new Date("2026-06-18T00:02:00.000Z"),
+        template: {
+          id: "template_123",
+          key: "contract_review_standard",
+          name: "Contract Review - Standard",
+          version: 1
+        },
+        _count: {
+          findings: 1
+        }
+      });
+      const checklistFindingFindManyMock = jest.fn().mockResolvedValue([
+        {
+          id: "finding_123",
+          status: "FOUND",
+          executionStatus: "COMPLETED",
+          riskLevel: "NONE",
+          answer: "Governing law is New York.",
+          rationale: null,
+          confidence: 0.91,
+          citationQuoteVerified: true,
+          evidenceMissing: false,
+          qualityIssues: [],
+          reviewerStatus: "PENDING",
+          reviewerNote: null,
+          reviewedBy: null,
+          reviewedAt: null,
+          createdAt: new Date("2026-06-18T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+          question: {
+            id: "question_123",
+            key: "governing_law",
+            label: "Governing law",
+            prompt: "Identify governing law.",
+            position: 1
+          },
+          citations: [
+            {
+              pageNumber: 4,
+              section: "Governing Law",
+              chunkPosition: 12
+            }
+          ],
+          _count: {
+            citations: 2
+          }
+        }
+      ]);
+      const checklistFindingCitationGroupByMock = jest.fn().mockResolvedValue([
+        {
+          findingId: "finding_123",
+          _count: {
+            _all: 1
+          }
+        }
+      ]);
+
+      getPrismaMock.mockReturnValue({
+        document: {
+          findFirst: documentFindFirstMock
+        },
+        checklistRun: {
+          findFirst: checklistRunFindFirstMock
+        },
+        checklistFinding: {
+          findMany: checklistFindingFindManyMock
+        },
+        checklistFindingCitation: {
+          groupBy: checklistFindingCitationGroupByMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        getOwnedLatestChecklistRunWorkspace({
+          documentId: "doc_123",
+          userId: "user_123",
+          take: 50
+        })
+      ).resolves.toMatchObject({
+        documentId: "doc_123",
+        run: {
+          id: "run_123",
+          findingCount: 1
+        },
+        findings: {
+          runId: "run_123",
+          findings: [
+            {
+              id: "finding_123",
+              citationCount: 2,
+              verifiedCitationCount: 1
+            }
+          ]
+        }
+      });
+      expect(checklistRunFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("findings");
+      expect(checklistFindingFindManyMock.mock.calls[0]?.[0]).toMatchObject({
+        where: {
+          runId: "run_123",
+          documentId: "doc_123"
+        },
+        take: 51
+      });
+    });
+
+    it("lists checklist findings with bounded preview citations scoped to the owned document", async () => {
+      const checklistRunFindFirstMock = jest.fn().mockResolvedValue({ id: "run_123" });
+      const checklistFindingFindManyMock = jest.fn().mockResolvedValue([
+        {
+          id: "finding_123",
+          status: "FOUND",
+          executionStatus: "COMPLETED",
+          riskLevel: "NONE",
+          answer: "Governing law is New York.",
+          rationale: null,
+          confidence: 0.91,
+          citationQuoteVerified: true,
+          evidenceMissing: false,
+          qualityIssues: [],
+          reviewerStatus: "PENDING",
+          reviewerNote: null,
+          reviewedBy: null,
+          reviewedAt: null,
+          createdAt: new Date("2026-06-18T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+          question: {
+            id: "question_123",
+            key: "governing_law",
+            label: "Governing law",
+            prompt: "Identify governing law.",
+            position: 1
+          },
+          citations: [
+            {
+              pageNumber: 4,
+              section: "Governing Law",
+              chunkPosition: 12
+            }
+          ],
+          _count: {
+            citations: 2
+          }
+        }
+      ]);
+      const checklistFindingCitationGroupByMock = jest.fn().mockResolvedValue([
+        {
+          findingId: "finding_123",
+          _count: {
+            _all: 1
+          }
+        }
+      ]);
+
+      getPrismaMock.mockReturnValue({
+        checklistRun: {
+          findFirst: checklistRunFindFirstMock
+        },
+        checklistFinding: {
+          findMany: checklistFindingFindManyMock
+        },
+        checklistFindingCitation: {
+          groupBy: checklistFindingCitationGroupByMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        listOwnedChecklistRunFindings({
+          documentId: "doc_123",
+          runId: "run_123",
+          userId: "user_123",
+          take: 25
+        })
+      ).resolves.toMatchObject({
+        documentId: "doc_123",
+        runId: "run_123",
+        findings: [
+          {
+            id: "finding_123",
+            citationCount: 2,
+            verifiedCitationCount: 1,
+            primaryCitation: {
+              pageNumber: 4
+            }
+          }
+        ],
+        hasMore: false
+      });
+      expect(checklistRunFindFirstMock).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          id: "run_123",
+          documentId: "doc_123",
+          userId: "user_123",
+          document: {
+            archivedAt: null
+          }
+        }
+      }));
+      expect(checklistFindingFindManyMock.mock.calls[0]?.[0]).toMatchObject({
+        where: {
+          runId: "run_123",
+          documentId: "doc_123"
+        },
+        take: 26,
+        select: {
+          citations: {
+            where: {
+              documentId: "doc_123"
+            },
+            take: 1
+          },
+          _count: {
+            select: {
+              citations: {
+                where: {
+                  documentId: "doc_123"
+                }
+              }
+            }
+          }
+        }
+      });
+      expect(checklistFindingCitationGroupByMock).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          findingId: {
+            in: ["finding_123"]
+          },
+          documentId: "doc_123",
+          verified: true
+        }
+      }));
+    });
+
+    it("loads finding citations only through matching owned document and run scope", async () => {
+      const checklistFindingFindFirstMock = jest.fn().mockResolvedValue({
+        id: "finding_123",
+        citations: [
+          {
+            id: "citation_123",
+            chunkId: "chunk_123",
+            citationIndex: 1,
+            quotedText: "This Agreement is governed by New York law.",
+            pageNumber: 4,
+            section: "Governing Law",
+            chunkPosition: 12,
+            relevanceScore: 0.91,
+            verified: true
+          }
+        ]
+      });
+
+      getPrismaMock.mockReturnValue({
+        checklistFinding: {
+          findFirst: checklistFindingFindFirstMock
+        }
+      } as unknown as ReturnType<typeof getPrisma>);
+
+      await expect(
+        getOwnedChecklistFindingCitations({
+          documentId: "doc_123",
+          findingId: "finding_123",
+          userId: "user_123"
+        })
+      ).resolves.toMatchObject({
+        documentId: "doc_123",
+        findingId: "finding_123",
+        citations: [
+          {
+            id: "citation_123",
+            quotedText: "This Agreement is governed by New York law."
+          }
+        ]
+      });
+      expect(checklistFindingFindFirstMock).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          id: "finding_123",
+          documentId: "doc_123",
+          run: {
+            documentId: "doc_123",
+            userId: "user_123",
+            document: {
+              archivedAt: null
+            }
+          }
+        },
+        select: {
+          id: true,
+          citations: expect.objectContaining({
+            where: {
+              documentId: "doc_123"
+            }
+          })
+        }
+      }));
     });
   });
 

@@ -1,4 +1,4 @@
-import { inngestFunctionRegistrations } from "@/inngest/registry";
+import { getActiveInngestFunctionRegistrations } from "@/inngest/registry";
 import { isProductionRuntime } from "@/lib/env";
 import { logServerInfo } from "@/lib/server/logger";
 import type { QueueHealthResponse, QueueRecentFallback } from "@/types/api";
@@ -145,12 +145,13 @@ export function recordQueueFallbackFinished(input: FinishQueueFallbackInput): vo
 export function getQueueHealthStatus(): QueueHealthResponse {
   const mode = runtimeMode();
   const directLocalFallbackEnabled = mode === "non-production";
+  const scheduledFunctionsEnabled = mode === "production";
 
   return {
     runtimeMode: mode,
     provider: "inngest",
     servePath: "/api/inngest",
-    registeredFunctions: inngestFunctionRegistrations.map((registration) => ({
+    registeredFunctions: getActiveInngestFunctionRegistrations({ scheduledFunctionsEnabled }).map((registration) => ({
       id: registration.id,
       trigger: registration.trigger
     })),

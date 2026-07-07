@@ -144,6 +144,7 @@ export type DocumentSummary = {
 export type ProjectReference = {
   id: string;
   name: string;
+  isImplicit?: boolean;
 };
 
 export type ProjectSummary = ProjectReference & {
@@ -320,6 +321,25 @@ export type ChecklistFindingDetails = {
   citations: ChecklistFindingCitation[];
 };
 
+export type ChecklistFindingCitationPreview = Pick<
+  ChecklistFindingCitation,
+  "pageNumber" | "section" | "chunkPosition"
+>;
+
+export type ChecklistFindingListItem = Omit<ChecklistFindingDetails, "citations"> & {
+  citationCount: number;
+  verifiedCitationCount: number;
+  primaryCitation: ChecklistFindingCitationPreview | null;
+};
+
+export type ChecklistFindingListResponse = {
+  documentId: string;
+  runId: string;
+  findings: ChecklistFindingListItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+};
+
 export type ProjectMatrixCellDetails = {
   id: string;
   projectRunId: string;
@@ -422,6 +442,25 @@ export type ChecklistRunDetails = {
   findings: ChecklistFindingDetails[];
 };
 
+export type ChecklistRunSummary = Omit<ChecklistRunDetails, "findings"> & {
+  findingCount: number;
+};
+
+export type LatestChecklistRunSummaryResponse = {
+  documentId: string;
+  run: ChecklistRunSummary | null;
+};
+
+export type LatestChecklistRunWorkspaceResponse = LatestChecklistRunSummaryResponse & {
+  findings: ChecklistFindingListResponse | null;
+};
+
+export type ChecklistFindingCitationsResponse = {
+  documentId: string;
+  findingId: string;
+  citations: ChecklistFindingCitation[];
+};
+
 export type ProjectChecklistRunDocumentDetails = {
   id: string;
   projectRunId: string;
@@ -477,6 +516,7 @@ export type DocumentDetails = {
   fileName: string;
   displayName: string;
   description: string | null;
+  project: ProjectReference | null;
   mimeType: string;
   sizeBytes: number;
   documentType: DocumentType;
@@ -497,6 +537,31 @@ export type DocumentDetails = {
   recentMessages: AgentChatMessage[];
   checklistRun: ChecklistRunDetails | null;
 };
+
+export type DocumentWorkspaceStatus = Pick<
+  DocumentDetails,
+  | "id"
+  | "fileName"
+  | "displayName"
+  | "description"
+  | "project"
+  | "mimeType"
+  | "sizeBytes"
+  | "documentType"
+  | "status"
+  | "processingRunId"
+  | "uploadDate"
+  | "updatedAt"
+  | "contentLoaded"
+  | "workspaceLoaded"
+  | "pageCount"
+  | "failureReason"
+  | "extraction"
+  | "artifacts"
+  | "chunkCount"
+  | "indexingProgress"
+  | "processingState"
+>;
 
 export type UploadDocumentResponse = {
   documentId: string;
@@ -587,6 +652,9 @@ export type RunTimingWaterfallItem = {
   durationMs: number | null;
   inputCount: number | null;
   outputCount: number | null;
+  cacheCreationInputTokens: number | null;
+  cacheReadInputTokens: number | null;
+  estimatedCostUsd: number | null;
   retrievedChunkCount: number | null;
   citationCount: number | null;
   findingCount: number | null;

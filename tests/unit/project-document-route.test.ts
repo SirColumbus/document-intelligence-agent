@@ -1,7 +1,8 @@
-import { DELETE, POST } from "@/app/api/projects/[id]/documents/route";
+import { DELETE, GET, POST } from "@/app/api/projects/[id]/documents/route";
 import { AppError } from "@/lib/api-error";
 import { requireCurrentUser } from "@/lib/auth/supabase-server";
 import { logServerError } from "@/lib/server/logger";
+import { listProjectDocumentSummariesForUser } from "@/lib/services/document-service";
 import { addOwnedDocumentToProject, removeOwnedDocumentFromProject } from "@/lib/services/project-service";
 import { revalidateWorkspaceViews } from "@/lib/workspace-cache";
 import type { ProjectDocumentMembership } from "@/lib/services/project-service";
@@ -28,6 +29,10 @@ jest.mock("@/lib/services/project-service", () => ({
   removeOwnedDocumentFromProject: jest.fn()
 }));
 
+jest.mock("@/lib/services/document-service", () => ({
+  listProjectDocumentSummariesForUser: jest.fn()
+}));
+
 jest.mock("@/lib/server/logger", () => ({
   logServerError: jest.fn()
 }));
@@ -37,6 +42,7 @@ jest.mock("@/lib/workspace-cache", () => ({
 }));
 
 const requireCurrentUserMock = requireCurrentUser as jest.MockedFunction<typeof requireCurrentUser>;
+const listProjectDocumentSummariesForUserMock = listProjectDocumentSummariesForUser as jest.MockedFunction<typeof listProjectDocumentSummariesForUser>;
 const addOwnedDocumentToProjectMock = addOwnedDocumentToProject as jest.MockedFunction<typeof addOwnedDocumentToProject>;
 const removeOwnedDocumentFromProjectMock = removeOwnedDocumentFromProject as jest.MockedFunction<typeof removeOwnedDocumentFromProject>;
 const logServerErrorMock = logServerError as jest.MockedFunction<typeof logServerError>;
@@ -78,12 +84,74 @@ function buildMembership(overrides: Partial<ProjectDocumentMembership> = {}): Pr
 beforeEach(() => {
   requireCurrentUserMock.mockReset();
   requireCurrentUserMock.mockResolvedValue({ id: "user_123", email: "owner@example.com" });
+  listProjectDocumentSummariesForUserMock.mockReset();
+  listProjectDocumentSummariesForUserMock.mockResolvedValue({
+    documents: [],
+    totalCount: 0,
+    hasNextPage: false,
+    totalCountExact: true
+  });
   addOwnedDocumentToProjectMock.mockReset();
   addOwnedDocumentToProjectMock.mockResolvedValue(buildMembership());
   removeOwnedDocumentFromProjectMock.mockReset();
   removeOwnedDocumentFromProjectMock.mockResolvedValue(buildMembership());
   logServerErrorMock.mockReset();
   revalidateWorkspaceViewsMock.mockReset();
+});
+
+describe("project document membership GET route", () => {
+  it("lists the user's project documents with processing readiness state", async () => {
+    listProjectDocumentSummariesForUserMock.mockResolvedValue({
+      documents: [
+        {
+          id: "doc_123",
+          fileName: "source.pdf",
+          displayName: "Source",
+          status: "EXTRACTED",
+          updatedAt: "2026-06-29T12:00:00.000Z",
+          processingState: {
+            currentStage: "READY_FOR_CHECKLIST",
+            stageStatus: "COMPLETED",
+            progress: {
+              totalChunks: 2,
+              indexedChunks: 2,
+              pageCount: 1,
+              percent: 100
+            },
+            retryable: false,
+            stalled: false,
+            message: "Ready for checklist",
+            stages: []
+          }
+        }
+      ],
+      totalCount: 1,
+      hasNextPage: false,
+      totalCountExact: true
+    });
+
+    const response = await GET({} as Request, routeContext());
+    const body = (await response.json()) as { data?: { totalCount?: number; documents?: unknown[] } };
+
+    expect(response.status).toBe(200);
+    expect(listProjectDocumentSummariesForUserMock).toHaveBeenCalledWith("user_123", "project_123", {
+      includeTotalCount: true,
+      take: 100
+    });
+    expect(body.data?.totalCount).toBe(1);
+    expect(body.data?.documents).toHaveLength(1);
+  });
+
+  it("requires authentication before listing project documents", async () => {
+    requireCurrentUserMock.mockRejectedValue(new AppError("You must be signed in to continue.", "UNAUTHORIZED", 401));
+
+    const response = await GET({} as Request, routeContext());
+    const body = (await response.json()) as { code?: string };
+
+    expect(response.status).toBe(401);
+    expect(body.code).toBe("UNAUTHORIZED");
+    expect(listProjectDocumentSummariesForUserMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("project document membership POST route", () => {

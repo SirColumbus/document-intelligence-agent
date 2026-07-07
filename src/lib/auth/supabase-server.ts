@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import { cookies, headers } from "next/headers";
 import { cache } from "react";
 import { authNotConfigured, authProviderUnavailable, unauthorized } from "@/lib/api-error";
+import { isSupabaseAuthUnavailableError } from "@/lib/auth/supabase-errors";
 import { APP_AUTH_SESSION_COOKIE, SUPABASE_ACCESS_TOKEN_COOKIE } from "@/lib/auth/session-cookies";
 import { verifyAppAuthSession, type AppAuthSessionUser } from "@/lib/auth/app-session";
 import {
@@ -39,34 +40,6 @@ function readMetadataString(metadata: unknown, keys: string[]): string | undefin
   }
 
   return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function getStringProperty(value: Record<string, unknown>, property: string): string | null {
-  const propertyValue = value[property];
-  return typeof propertyValue === "string" && propertyValue.trim().length > 0 ? propertyValue : null;
-}
-
-function getNumberProperty(value: Record<string, unknown>, property: string): number | null {
-  const propertyValue = value[property];
-  return typeof propertyValue === "number" && Number.isFinite(propertyValue) ? propertyValue : null;
-}
-
-function isSupabaseAuthUnavailableError(error: unknown): boolean {
-  if (!isRecord(error)) {
-    return false;
-  }
-
-  const name = getStringProperty(error, "name");
-  if (name === "AuthRetryableFetchError") {
-    return true;
-  }
-
-  const status = getNumberProperty(error, "status");
-  return name === "AuthApiError" && status !== null && status >= 500;
 }
 
 function throwAuthProviderUnavailable(error: unknown): never {

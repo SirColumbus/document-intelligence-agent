@@ -95,7 +95,7 @@ function getOptionalEnv(name: keyof NodeJS.ProcessEnv): string | undefined {
 const embeddingProviderIdSchema = z.enum(EMBEDDING_PROVIDER_IDS);
 
 export function getEmbeddingProviderId(): EmbeddingProviderId {
-  const value = getOptionalEnv("EMBEDDING_PROVIDER") ?? "voyage";
+  const value = getOptionalEnv("EMBEDDING_PROVIDER") ?? "jina";
   const parsed = embeddingProviderIdSchema.safeParse(value);
   if (!parsed.success) {
     throw new Error(`Invalid embedding provider configuration: EMBEDDING_PROVIDER must be one of ${EMBEDDING_PROVIDER_IDS.join(", ")}.`);
