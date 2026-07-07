@@ -14,3 +14,4 @@ LARGE DOCS/
 dist
 generated
 tsconfig.tsbuildinfo
+.vercel

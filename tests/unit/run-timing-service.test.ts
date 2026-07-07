@@ -62,6 +62,9 @@ function buildTiming(overrides: Partial<WorkflowPhaseTiming> = {}): WorkflowPhas
     durationMs: 1500,
     inputCount: null,
     outputCount: null,
+    cacheCreationInputTokens: null,
+    cacheReadInputTokens: null,
+    estimatedCostUsd: null,
     retrievedChunkCount: null,
     citationCount: null,
     findingCount: null,
@@ -382,6 +385,65 @@ describe("run timing service", () => {
       failedPhaseCount: 0,
       waterfall: []
     });
+  });
+
+  it("falls back to base timing fields when model usage telemetry fields are not in the active Prisma client", async () => {
+    const client = buildClient();
+    const projectRunFindFirstMock = client.projectChecklistRun.findFirst as jest.Mock;
+    const timingFindManyMock = client.workflowPhaseTiming.findMany as jest.Mock;
+    projectRunFindFirstMock.mockResolvedValue({
+      id: "project_run_123",
+      status: "COMPLETED",
+      totalDocuments: 1,
+      completedDocuments: 1,
+      failedDocuments: 0,
+      startedAt: new Date("2026-07-02T10:00:00.000Z"),
+      completedAt: new Date("2026-07-02T10:00:03.000Z"),
+      failedAt: null
+    });
+    timingFindManyMock
+      .mockRejectedValueOnce({
+        name: "PrismaClientValidationError",
+        message: "Unknown field `cacheCreationInputTokens` for select statement on model `WorkflowPhaseTiming`."
+      })
+      .mockResolvedValueOnce([
+        buildTiming({
+          phaseName: "model_document_checklist_batch",
+          durationMs: 2400,
+          cacheCreationInputTokens: undefined,
+          cacheReadInputTokens: undefined,
+          estimatedCostUsd: undefined
+        } as Partial<WorkflowPhaseTiming>)
+      ]);
+
+    await expect(getProjectChecklistRunTimingSummary({
+      userId: "user_123",
+      projectId: "project_123",
+      runId: "project_run_123",
+      client
+    })).resolves.toMatchObject({
+      projectId: "project_123",
+      runId: "project_run_123",
+      recordedDurationMs: 2400,
+      waterfall: [
+        {
+          phaseName: "model_document_checklist_batch",
+          cacheCreationInputTokens: null,
+          cacheReadInputTokens: null,
+          estimatedCostUsd: null
+        }
+      ]
+    });
+
+    expect(timingFindManyMock).toHaveBeenCalledTimes(2);
+    expect(timingFindManyMock.mock.calls[0]?.[0].select).toEqual(expect.objectContaining({
+      cacheCreationInputTokens: true,
+      cacheReadInputTokens: true,
+      estimatedCostUsd: true
+    }));
+    expect(timingFindManyMock.mock.calls[1]?.[0].select).not.toHaveProperty("cacheCreationInputTokens");
+    expect(timingFindManyMock.mock.calls[1]?.[0].select).not.toHaveProperty("cacheReadInputTokens");
+    expect(timingFindManyMock.mock.calls[1]?.[0].select).not.toHaveProperty("estimatedCostUsd");
   });
 
   it("does not query timings when a project run is not owned by the user", async () => {

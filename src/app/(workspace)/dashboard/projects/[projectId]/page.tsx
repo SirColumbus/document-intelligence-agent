@@ -381,6 +381,12 @@ function SourcesPanel({
   );
 }
 
+function isProjectDocumentChecklistReady(document: ProjectDocumentListItem): boolean {
+  const progress = document.processingState.progress;
+
+  return document.status === "EXTRACTED" && progress.totalChunks > 0 && progress.indexedChunks === progress.totalChunks;
+}
+
 function ProjectRightPane({
   defaultProjectId,
   documents,
@@ -398,12 +404,15 @@ function ProjectRightPane({
   totalCount: number;
   totalCountExact: boolean;
 }): JSX.Element {
+  const notReadyDocumentCount = documents.filter((document) => !isProjectDocumentChecklistReady(document)).length;
+
   return (
     <aside className="space-y-4 lg:sticky lg:top-20 lg:mt-[41px] lg:self-start" aria-label="Project tools">
       <div className="overflow-hidden rounded-[14px] border border-[#d8d7d4] bg-white text-[#20201f]">
         <ProjectChecklistRunPanel
           documentCount={totalCount}
           initialRuns={projectChecklistRuns}
+          notReadyDocumentCount={notReadyDocumentCount}
           projectId={defaultProjectId}
           refreshOnMount={false}
         />

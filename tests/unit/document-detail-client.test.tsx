@@ -1,7 +1,17 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DocumentDetailClient } from "@/app/(workspace)/documents/[id]/document-detail-client";
-import type { ChecklistFindingDetails, ChecklistRunDetails, DocumentDetails, QueueHealthResponse } from "@/types/api";
+import type {
+  ChecklistFindingCitationsResponse,
+  ChecklistFindingDetails,
+  ChecklistFindingListResponse,
+  ChecklistRunDetails,
+  ChecklistRunSummary,
+  DocumentDetails,
+  DocumentWorkspaceStatus,
+  LatestChecklistRunWorkspaceResponse,
+  QueueHealthResponse
+} from "@/types/api";
 import { toast } from "sonner";
 
 const pushMock = jest.fn();
@@ -120,6 +130,67 @@ function buildChecklistRun(overrides: Partial<ChecklistRunDetails> = {}): Checkl
   };
 }
 
+function buildChecklistRunSummary(run: ChecklistRunDetails): ChecklistRunSummary {
+  return {
+    id: run.id,
+    documentId: run.documentId,
+    templateId: run.templateId,
+    templateKey: run.templateKey,
+    templateName: run.templateName,
+    templateVersion: run.templateVersion,
+    status: run.status,
+    failureReason: run.failureReason,
+    totalQuestions: run.totalQuestions,
+    completedQuestions: run.completedQuestions,
+    verifiedFindingCount: run.verifiedFindingCount,
+    missingEvidenceCount: run.missingEvidenceCount,
+    citationSupportRate: run.citationSupportRate,
+    averageConfidence: run.averageConfidence,
+    startedAt: run.startedAt,
+    completedAt: run.completedAt,
+    failedAt: run.failedAt,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    findingCount: run.findings.length
+  };
+}
+
+function buildChecklistFindingListResponse(run: ChecklistRunDetails): ChecklistFindingListResponse {
+  return {
+    documentId: run.documentId,
+    runId: run.id,
+    findings: run.findings.map((finding) => {
+      const { citations, ...findingWithoutCitations } = finding;
+      const primaryCitation = citations[0] ?? null;
+
+      return {
+        ...findingWithoutCitations,
+        citationCount: citations.length,
+        verifiedCitationCount: citations.filter((citation) => citation.verified).length,
+        primaryCitation: primaryCitation
+          ? {
+              pageNumber: primaryCitation.pageNumber,
+              section: primaryCitation.section,
+              chunkPosition: primaryCitation.chunkPosition
+            }
+          : null
+      };
+    }),
+    nextCursor: null,
+    hasMore: false
+  };
+}
+
+function buildChecklistFindingCitationsResponse(
+  finding: ChecklistFindingDetails
+): ChecklistFindingCitationsResponse {
+  return {
+    documentId: "doc_123",
+    findingId: finding.id,
+    citations: finding.citations
+  };
+}
+
 function buildDocument(overrides: Partial<DocumentDetails> = {}): DocumentDetails {
   const status = overrides.status ?? "PROCESSING";
   const updatedAt = overrides.updatedAt ?? "2026-06-17T10:00:00.000Z";
@@ -155,6 +226,7 @@ function buildDocument(overrides: Partial<DocumentDetails> = {}): DocumentDetail
     fileName: "vendor-agreement.pdf",
     displayName: "Vendor agreement",
     description: null,
+    project: null,
     mimeType: "application/pdf",
     sizeBytes: 2048,
     documentType: "UNKNOWN",
@@ -173,6 +245,40 @@ function buildDocument(overrides: Partial<DocumentDetails> = {}): DocumentDetail
     recentMessages: [],
     checklistRun: null,
     ...overrides
+  };
+}
+
+function buildDocumentWorkspaceStatus(document: DocumentDetails): DocumentWorkspaceStatus {
+  return {
+    id: document.id,
+    fileName: document.fileName,
+    displayName: document.displayName,
+    description: document.description,
+    project: document.project,
+    mimeType: document.mimeType,
+    sizeBytes: document.sizeBytes,
+    documentType: document.documentType,
+    status: document.status,
+    processingRunId: document.processingRunId,
+    uploadDate: document.uploadDate,
+    updatedAt: document.updatedAt,
+    contentLoaded: document.contentLoaded,
+    workspaceLoaded: true,
+    pageCount: document.pageCount,
+    failureReason: document.failureReason,
+    extraction: document.extraction,
+    artifacts: document.artifacts,
+    chunkCount: document.chunkCount,
+    indexingProgress: document.indexingProgress,
+    processingState: document.processingState
+  };
+}
+
+function latestChecklistRunWorkspaceResponse(run: ChecklistRunDetails | null): LatestChecklistRunWorkspaceResponse {
+  return {
+    documentId: "doc_123",
+    run: run ? buildChecklistRunSummary(run) : null,
+    findings: run ? buildChecklistFindingListResponse(run) : null
   };
 }
 
@@ -237,6 +343,13 @@ function deferredResponse(): {
   };
 }
 
+function setDocumentVisibility(visibilityState: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: visibilityState
+  });
+}
+
 beforeEach(() => {
   jest.useFakeTimers();
   jest.setSystemTime(new Date("2026-06-17T10:05:00.000Z"));
@@ -249,24 +362,75 @@ beforeEach(() => {
     value: fetchMock,
     writable: true
   });
+  setDocumentVisibility("visible");
 });
 
 afterEach(() => {
+  setDocumentVisibility("visible");
   jest.runOnlyPendingTimers();
   jest.useRealTimers();
 });
 
+test("shows only the document title for implicit single-document workflow projects", () => {
+  render(<DocumentDetailClient initialDocument={buildDocument({
+    displayName: "Standalone review packet",
+    fileName: "standalone-review-packet.docx",
+    status: "FAILED",
+    project: {
+      id: "implicit_project_123",
+      name: "Single-document workflow: Standalone review packet",
+      isImplicit: true
+    }
+  })} />);
+
+  expect(screen.getByRole("heading", { name: "standalone-review-packet.docx" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Single-document workflow/i })).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Document breadcrumb")).not.toBeInTheDocument();
+});
+
+test("shows the project breadcrumb for documents attached to a real project", () => {
+  render(<DocumentDetailClient initialDocument={buildDocument({
+    displayName: "Credit agreement",
+    fileName: "credit-agreement.docx",
+    status: "FAILED",
+    project: {
+      id: "project_123",
+      name: "Loan diligence",
+      isImplicit: false
+    }
+  })} />);
+
+  expect(screen.getByRole("link", { name: "Loan diligence" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "credit-agreement.docx" })).toBeVisible();
+  expect(screen.getByLabelText("Document breadcrumb")).toBeVisible();
+});
+
 test("hydrates a lightweight workspace shell after navigation", async () => {
-  fetchMock.mockResolvedValue(jsonResponse({
-    data: buildDocument({
-      status: "EXTRACTED",
-      contentLoaded: false,
-      workspaceLoaded: true,
-      chunkCount: 847,
-      pageCount: 43,
-      checklistRun: buildChecklistRun()
-    })
-  }));
+  jest.useRealTimers();
+  const checklistRun = buildChecklistRun();
+  const hydratedDocument = buildDocument({
+    status: "EXTRACTED",
+    contentLoaded: false,
+    workspaceLoaded: true,
+    chunkCount: 847,
+    pageCount: 43,
+    checklistRun: null
+  });
+  fetchMock.mockImplementation((url: string) => {
+    if (url === "/api/documents/doc_123/processing-status") {
+      return Promise.resolve(jsonResponse({ data: buildDocumentWorkspaceStatus(hydratedDocument) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(checklistRun) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-findings/finding_1/citations") {
+      return Promise.resolve(jsonResponse({ data: buildChecklistFindingCitationsResponse(checklistRun.findings[0]) }));
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
 
   render(<DocumentDetailClient initialDocument={buildDocument({
     status: "EXTRACTED",
@@ -280,7 +444,11 @@ test("hydrates a lightweight workspace shell after navigation", async () => {
   expect(screen.getByText("Loading verified checklist findings and citations.")).toBeVisible();
 
   await waitFor(() => {
-    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123?view=summary", expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/processing-status", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/checklist-runs/latest/workspace?take=50", expect.objectContaining({
       cache: "no-store",
       method: "GET"
     }));
@@ -288,15 +456,77 @@ test("hydrates a lightweight workspace shell after navigation", async () => {
 
   expect(await screen.findByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
   expect(screen.getByRole("row", { name: /Persisted Cross-Default/ })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Finding details" })).not.toBeInTheDocument();
+  expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain("/api/documents/doc_123/checklist-findings/finding_1/citations");
+  fireEvent.click(screen.getByRole("button", { name: "Open Persisted Governing Law" }));
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/checklist-findings/finding_1/citations", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+  });
+  jest.useFakeTimers();
+});
+
+test("loads checklist workspace without waiting for shell status hydration", async () => {
+  jest.useRealTimers();
+  const statusResponse = deferredResponse();
+  const checklistRun = buildChecklistRun();
+  const hydratedDocument = buildDocument({
+    status: "EXTRACTED",
+    contentLoaded: false,
+    workspaceLoaded: true,
+    chunkCount: 847,
+    pageCount: 43,
+    checklistRun: null
+  });
+  fetchMock.mockImplementation((url: string) => {
+    if (url === "/api/documents/doc_123/processing-status") {
+      return statusResponse.promise;
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(checklistRun) }));
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
+
+  render(<DocumentDetailClient initialDocument={buildDocument({
+    status: "EXTRACTED",
+    contentLoaded: false,
+    workspaceLoaded: false,
+    chunkCount: 847,
+    pageCount: 43,
+    checklistRun: null
+  })} />);
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/processing-status", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/checklist-runs/latest/workspace?take=50", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+  });
+
+  expect(await screen.findByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
+
+  statusResponse.resolve(jsonResponse({ data: buildDocumentWorkspaceStatus(hydratedDocument) }));
+  await waitFor(() => {
+    expect(screen.queryByText("Loading verified checklist findings and citations.")).not.toBeInTheDocument();
+  });
+  jest.useFakeTimers();
 });
 
 test("polls document details every 2.5 seconds while processing and stops after extraction", async () => {
-  fetchMock.mockResolvedValue(jsonResponse({
-    data: buildDocument({
-      documentType: "CONTRACT",
-      status: "EXTRACTED",
-      contentLoaded: false,
-      pageCount: 2,
+  const extractedDocument = buildDocument({
+        documentType: "CONTRACT",
+        status: "EXTRACTED",
+        contentLoaded: false,
+        pageCount: 2,
       extraction: {
         type: "CONTRACT",
         fields: null,
@@ -312,8 +542,18 @@ test("polls document details every 2.5 seconds while processing and stops after 
       ],
       chunkCount: 8,
       checklistRun: null
-    })
-  }));
+  });
+  fetchMock.mockImplementation((url: string) => {
+    if (url === "/api/documents/doc_123/processing-status") {
+      return Promise.resolve(jsonResponse({ data: buildDocumentWorkspaceStatus(extractedDocument) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(null) }));
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
 
   render(<DocumentDetailClient initialDocument={buildDocument()} />);
 
@@ -324,7 +564,7 @@ test("polls document details every 2.5 seconds while processing and stops after 
   });
 
   await waitFor(() => {
-    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123?view=summary", expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/processing-status", expect.objectContaining({
       cache: "no-store",
       method: "GET"
     }));
@@ -341,41 +581,170 @@ test("polls document details every 2.5 seconds while processing and stops after 
   expect(fetchMock).toHaveBeenCalledTimes(fetchCountAfterExtraction);
 });
 
+test("backs off document status polling while processing state is unchanged", async () => {
+  const processingDocument = buildDocument();
+  fetchMock.mockResolvedValue(jsonResponse({ data: buildDocumentWorkspaceStatus(processingDocument) }));
+
+  render(<DocumentDetailClient initialDocument={processingDocument} />);
+
+  await act(async () => {
+    jest.advanceTimersByTime(2500);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  await act(async () => {
+    jest.advanceTimersByTime(4999);
+  });
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    jest.advanceTimersByTime(1);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("pauses document status polling while the tab is hidden and refreshes when visible", async () => {
+  setDocumentVisibility("hidden");
+  fetchMock.mockResolvedValue(jsonResponse({ data: buildDocumentWorkspaceStatus(buildDocument()) }));
+
+  render(<DocumentDetailClient initialDocument={buildDocument()} />);
+
+  await act(async () => {
+    jest.advanceTimersByTime(30000);
+  });
+
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  setDocumentVisibility("visible");
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(0);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/processing-status", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+  });
+});
+
+test("keeps rendered checklist rows mounted when extracted status polling repeats", async () => {
+  const checklistRun = buildChecklistRun();
+  const activeExtractedProcessingState = {
+    currentStage: "READY_FOR_CHECKLIST",
+    stageStatus: "RUNNING",
+    progress: {
+      totalChunks: 8,
+      indexedChunks: 8,
+      pageCount: 2,
+      percent: 100
+    },
+    retryable: false,
+    stalled: false,
+    message: "Finalizing checklist readiness.",
+    stages: []
+  } satisfies DocumentDetails["processingState"];
+  const polledDocument = buildDocument({
+    status: "EXTRACTED",
+    contentLoaded: false,
+    pageCount: 2,
+    chunkCount: 8,
+    checklistRun: null,
+    processingState: activeExtractedProcessingState
+  });
+  fetchMock.mockImplementation((url: string) => {
+    if (url === "/api/documents/doc_123/processing-status") {
+      return Promise.resolve(jsonResponse({ data: buildDocumentWorkspaceStatus(polledDocument) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(checklistRun) }));
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
+
+  render(<DocumentDetailClient initialDocument={buildDocument({
+    status: "EXTRACTED",
+    chunkCount: 8,
+    checklistRun,
+    processingState: activeExtractedProcessingState
+  })} />);
+
+  expect(screen.getByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
+
+  await act(async () => {
+    jest.advanceTimersByTime(2500);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/processing-status", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+  });
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(screen.getByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
+  expect(screen.getByRole("row", { name: /Persisted Cross-Default/ })).toBeVisible();
+  expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain("/api/documents/doc_123/checklist-runs/latest/workspace?take=50");
+});
+
 test("polls a queued checklist run until persisted findings arrive", async () => {
   const completedRun = buildChecklistRun();
-  fetchMock
-    .mockResolvedValueOnce(jsonResponse({
-      data: {
-        documentId: "doc_123",
-        queued: true,
-        reused: false,
-        run: buildChecklistRun({
-          status: "RUNNING",
-          findings: [],
-          totalQuestions: 2,
-          completedQuestions: 0,
-          verifiedFindingCount: 0,
-          missingEvidenceCount: 0,
-          citationSupportRate: null,
-          averageConfidence: null,
-          completedAt: null,
-          updatedAt: "2026-06-17T10:02:30.000Z"
-        })
-      }
-    }))
-    .mockResolvedValueOnce(jsonResponse({
-      data: buildDocument({
-        documentType: "CONTRACT",
-        status: "EXTRACTED",
-        contentLoaded: false,
-        pageCount: 43,
-        chunkCount: 847,
-        checklistRun: completedRun
-      })
-    }));
+  const runningRun = buildChecklistRun({
+    status: "RUNNING",
+    findings: [],
+    totalQuestions: 2,
+    completedQuestions: 0,
+    verifiedFindingCount: 0,
+    missingEvidenceCount: 0,
+    citationSupportRate: null,
+    averageConfidence: null,
+    completedAt: null,
+    updatedAt: "2026-06-17T10:02:30.000Z"
+  });
+  let latestRun: ChecklistRunDetails | null = null;
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(latestRun) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs" && init?.method === "POST") {
+      latestRun = runningRun;
+      return Promise.resolve(jsonResponse({
+        data: {
+          documentId: "doc_123",
+          queued: true,
+          reused: false,
+          run: runningRun
+        }
+      }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-findings/finding_1/citations") {
+      return Promise.resolve(jsonResponse({ data: buildChecklistFindingCitationsResponse(completedRun.findings[0]) }));
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
 
   render(<DocumentDetailClient initialDocument={buildDocument({ status: "EXTRACTED", chunkCount: 847, pageCount: 43 })} />);
 
+  await waitFor(() => {
+    expect(screen.getAllByRole("button", { name: "Run checklist" })[0]).toBeEnabled();
+  });
   fireEvent.click(screen.getAllByRole("button", { name: "Run checklist" })[0]);
 
   await waitFor(() => {
@@ -388,21 +757,30 @@ test("polls a queued checklist run until persisted findings arrive", async () =>
     });
   });
   expect(await screen.findByText("0/2 checks complete")).toBeVisible();
+  latestRun = completedRun;
 
   await act(async () => {
     jest.advanceTimersByTime(2500);
   });
 
   await waitFor(() => {
-    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123?view=summary", expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/checklist-runs/latest/workspace?take=50", expect.objectContaining({
       cache: "no-store",
       method: "GET"
     }));
   });
   expect(await screen.findByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
   expect(screen.getByRole("row", { name: /Persisted Cross-Default/ })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Finding details" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open Persisted Governing Law" }));
   expect(screen.getByRole("complementary", { name: "Finding details" })).toBeVisible();
   expect(screen.getByRole("heading", { name: "Persisted Governing Law" })).toBeVisible();
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith("/api/documents/doc_123/checklist-findings/finding_1/citations", expect.objectContaining({
+      cache: "no-store",
+      method: "GET"
+    }));
+  });
 
   const fetchCountAfterCompletion = fetchMock.mock.calls.length;
 
@@ -415,10 +793,23 @@ test("polls a queued checklist run until persisted findings arrive", async () =>
 
 test("shows checklist startup progress while the run request is still pending", async () => {
   const pendingRunResponse = deferredResponse();
-  fetchMock.mockReturnValueOnce(pendingRunResponse.promise);
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(null) }));
+    }
+
+    if (url === "/api/documents/doc_123/checklist-runs" && init?.method === "POST") {
+      return pendingRunResponse.promise;
+    }
+
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  });
 
   render(<DocumentDetailClient initialDocument={buildDocument({ status: "EXTRACTED", chunkCount: 847, pageCount: 43 })} />);
 
+  await waitFor(() => {
+    expect(screen.getAllByRole("button", { name: "Run checklist" })[0]).toBeEnabled();
+  });
   fireEvent.click(screen.getAllByRole("button", { name: "Run checklist" })[0]);
 
   const progress = screen.getByRole("region", { name: "Checklist run progress" });
@@ -498,7 +889,7 @@ test("reveals live chunk indexing progress while processing", () => {
   })} />);
 
   expect(screen.getByLabelText("Indexing progress: 80 / 129 chunks indexed")).toBeInTheDocument();
-  expect(screen.getAllByText("80 / 129 chunks indexed")).toHaveLength(2);
+  expect(screen.getAllByText("80 / 129 chunks indexed")).toHaveLength(1);
   expect(screen.getByText("62%")).toBeVisible();
   expect(screen.getByRole("button", { name: "Processing" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Run checklist" })).toBeDisabled();
@@ -506,7 +897,7 @@ test("reveals live chunk indexing progress while processing", () => {
 
 test("does not clutter the workspace with passive queue fallback mode", () => {
   render(<DocumentDetailClient
-    initialDocument={buildDocument({ status: "EXTRACTED", chunkCount: 8 })}
+    initialDocument={buildDocument({ status: "EXTRACTED", chunkCount: 8, checklistRun: buildChecklistRun() })}
     initialQueueHealth={buildQueueHealth()}
   />);
 
@@ -602,6 +993,10 @@ test("renders only the verification review workspace for a document", () => {
   expect(screen.getByRole("button", { name: "Found 1" })).toBeVisible();
   expect(screen.getByRole("row", { name: /Persisted Governing Law/ })).toBeVisible();
   expect(screen.getByRole("row", { name: /Persisted Cross-Default/ })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Finding details" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open Persisted Governing Law" }));
+  expect(screen.getByRole("complementary", { name: "Finding details" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Persisted Governing Law" })).toBeVisible();
   expect(screen.queryByRole("row", { name: /Prepayment Penalty/ })).not.toBeInTheDocument();
   expect(screen.queryByText(/Meridian/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/Atlas/i)).not.toBeInTheDocument();
@@ -785,37 +1180,43 @@ test("accepts explicit local processing fallback without pretending the job was 
 });
 
 test("submits a grounded chat question and renders the cited answer for assistive review", async () => {
-  fetchMock.mockResolvedValue(jsonResponse({
-    data: {
-      documentId: "doc_123",
-      conversationId: "conversation_123",
-      userMessage: {
-        id: "message_user_123",
-        role: "user",
-        content: "What is the renewal term?",
-        createdAt: "2026-06-17T10:03:00.000Z",
-        citations: []
-      },
-      assistantMessage: {
-        id: "message_assistant_123",
-        role: "assistant",
-        content: "The agreement renews annually unless either party gives notice.",
-        createdAt: "2026-06-17T10:03:01.000Z",
-        citations: [
-          {
-            id: "citation_123",
-            chunkId: "chunk_123",
-            citationIndex: 1,
-            quotedText: "The term renews for successive one-year periods.",
-            pageNumber: 4,
-            section: "Renewal",
-            chunkPosition: 7,
-            relevanceScore: 0.91
-          }
-        ]
-      }
+  fetchMock.mockImplementation((url: string) => {
+    if (url === "/api/documents/doc_123/checklist-runs/latest/workspace?take=50") {
+      return Promise.resolve(jsonResponse({ data: latestChecklistRunWorkspaceResponse(null) }));
     }
-  }));
+
+    return Promise.resolve(jsonResponse({
+      data: {
+        documentId: "doc_123",
+        conversationId: "conversation_123",
+        userMessage: {
+          id: "message_user_123",
+          role: "user",
+          content: "What is the renewal term?",
+          createdAt: "2026-06-17T10:03:00.000Z",
+          citations: []
+        },
+        assistantMessage: {
+          id: "message_assistant_123",
+          role: "assistant",
+          content: "The agreement renews annually unless either party gives notice.",
+          createdAt: "2026-06-17T10:03:01.000Z",
+          citations: [
+            {
+              id: "citation_123",
+              chunkId: "chunk_123",
+              citationIndex: 1,
+              quotedText: "The term renews for successive one-year periods.",
+              pageNumber: 4,
+              section: "Renewal",
+              chunkPosition: 7,
+              relevanceScore: 0.91
+            }
+          ]
+        }
+      }
+    }));
+  });
 
   render(<DocumentDetailClient initialDocument={buildDocument({ status: "EXTRACTED", chunkCount: 8 })} />);
 

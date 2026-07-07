@@ -3,19 +3,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Play, RotateCw } from "lucide-react";
 import { isApiErrorResponse, isApiSuccessResponse } from "@/lib/client/api";
+import { useAdaptivePolling } from "@/lib/client/adaptive-polling";
 import type {
   ProjectChecklistRunDetails,
   ProjectChecklistRunDocumentDetails,
   ProjectChecklistRunListResponse,
+  ProjectChecklistRunTimingResponse,
   ProjectRunState,
-  RunProjectChecklistResponse
+  RunProjectChecklistResponse,
+  RunTimingWaterfallItem
 } from "@/types/api";
 
 type ProjectChecklistRunPanelProps = {
   documentCount: number;
   initialRuns: ProjectChecklistRunDetails[];
+  notReadyDocumentCount?: number;
   projectId: string;
   refreshOnMount?: boolean;
+};
+
+type ProjectDocumentReadinessItem = {
+  id: string;
+  status: string;
+  processingState: {
+    progress: {
+      totalChunks: number;
+      indexedChunks: number;
+    };
+  };
+};
+
+type ProjectDocumentReadinessResponse = {
+  documents: ProjectDocumentReadinessItem[];
+  totalCount: number;
 };
 
 const PROJECT_RUN_STATUSES = new Set<ProjectChecklistRunDetails["status"]>(["RUNNING", "COMPLETED", "FAILED"]);
@@ -29,8 +49,11 @@ const PROJECT_RUN_DOCUMENT_STATUSES = new Set<ProjectChecklistRunDocumentDetails
   "FAILED"
 ]);
 const PROJECT_RUN_STATES = new Set<ProjectRunState>(["pending", "processing", "complete", "failed", "partial"]);
-const POLL_INTERVAL_MS = 2_500;
+const TIMING_STATUSES = new Set(["RUNNING", "COMPLETED", "FAILED"]);
+const POLL_BASE_INTERVAL_MS = 2_500;
+const POLL_MAX_INTERVAL_MS = 30_000;
 const STALE_PENDING_RUN_RETRY_MS = 60_000;
+const TRANSIENT_GET_RETRY_DELAY_MS = 250;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -123,6 +146,28 @@ function isProjectChecklistRunListResponse(value: unknown): value is ProjectChec
   return isObject(value) && typeof value.projectId === "string" && Array.isArray(value.runs) && value.runs.every(isProjectChecklistRunDetails);
 }
 
+function isProjectDocumentReadinessItem(value: unknown): value is ProjectDocumentReadinessItem {
+  if (!isObject(value) || !isObject(value.processingState) || !isObject(value.processingState.progress)) {
+    return false;
+  }
+
+  return (
+    typeof value.id === "string" &&
+    typeof value.status === "string" &&
+    typeof value.processingState.progress.totalChunks === "number" &&
+    typeof value.processingState.progress.indexedChunks === "number"
+  );
+}
+
+function isProjectDocumentReadinessResponse(value: unknown): value is ProjectDocumentReadinessResponse {
+  return (
+    isObject(value) &&
+    Array.isArray(value.documents) &&
+    value.documents.every(isProjectDocumentReadinessItem) &&
+    typeof value.totalCount === "number"
+  );
+}
+
 function isRunProjectChecklistResponse(value: unknown): value is RunProjectChecklistResponse {
   return (
     isObject(value) &&
@@ -131,6 +176,74 @@ function isRunProjectChecklistResponse(value: unknown): value is RunProjectCheck
     typeof value.reused === "boolean" &&
     isProjectChecklistRunDetails(value.run)
   );
+}
+
+function isRunTimingWaterfallItem(value: unknown): value is RunTimingWaterfallItem {
+  if (!isObject(value)) {
+    return false;
+  }
+
+  return (
+    typeof value.id === "string" &&
+    typeof value.phaseType === "string" &&
+    typeof value.phaseName === "string" &&
+    typeof value.status === "string" &&
+    TIMING_STATUSES.has(value.status) &&
+    typeof value.startedAt === "string" &&
+    isStringOrNull(value.completedAt) &&
+    isStringOrNull(value.failedAt) &&
+    isNumberOrNull(value.durationMs) &&
+    isNumberOrNull(value.inputCount) &&
+    isNumberOrNull(value.outputCount) &&
+    isNumberOrNull(value.cacheCreationInputTokens) &&
+    isNumberOrNull(value.cacheReadInputTokens) &&
+    isNumberOrNull(value.estimatedCostUsd) &&
+    isNumberOrNull(value.retrievedChunkCount) &&
+    isNumberOrNull(value.citationCount) &&
+    isNumberOrNull(value.findingCount) &&
+    isNumberOrNull(value.documentCount) &&
+    isNumberOrNull(value.questionCount) &&
+    isStringOrNull(value.provider) &&
+    isStringOrNull(value.model) &&
+    isStringOrNull(value.errorClass) &&
+    isStringOrNull(value.errorCode)
+  );
+}
+
+function isProjectChecklistRunTimingResponse(value: unknown): value is ProjectChecklistRunTimingResponse {
+  return (
+    isObject(value) &&
+    typeof value.projectId === "string" &&
+    typeof value.runId === "string" &&
+    typeof value.status === "string" &&
+    typeof value.startedAt === "string" &&
+    isStringOrNull(value.completedAt) &&
+    isStringOrNull(value.failedAt) &&
+    typeof value.runElapsedMs === "number" &&
+    typeof value.recordedDurationMs === "number" &&
+    typeof value.phaseCount === "number" &&
+    typeof value.runningPhaseCount === "number" &&
+    typeof value.completedPhaseCount === "number" &&
+    typeof value.failedPhaseCount === "number" &&
+    typeof value.totalDocuments === "number" &&
+    typeof value.completedDocuments === "number" &&
+    typeof value.failedDocuments === "number" &&
+    Array.isArray(value.waterfall) &&
+    value.waterfall.every(isRunTimingWaterfallItem)
+  );
+}
+
+function isProjectDocumentChecklistReady(document: ProjectDocumentReadinessItem): boolean {
+  const progress = document.processingState.progress;
+
+  return document.status === "EXTRACTED" && progress.totalChunks > 0 && progress.indexedChunks === progress.totalChunks;
+}
+
+function countUnreadyProjectDocuments(documentList: ProjectDocumentReadinessResponse): number {
+  const unknownDocumentCount = Math.max(documentList.totalCount - documentList.documents.length, 0);
+  const unreadyVisibleDocumentCount = documentList.documents.filter((document) => !isProjectDocumentChecklistReady(document)).length;
+
+  return unknownDocumentCount + unreadyVisibleDocumentCount;
 }
 
 function mergeRun(runs: ProjectChecklistRunDetails[], run: ProjectChecklistRunDetails): ProjectChecklistRunDetails[] {
@@ -191,6 +304,115 @@ function formatRunSummary(run: ProjectChecklistRunDetails): string {
   }
 
   return `${run.verifiedFindingCount} citation-supported findings, ${run.missingEvidenceCount} evidence gaps.`;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1_000) {
+    return `${ms}ms`;
+  }
+
+  const seconds = ms / 1_000;
+  if (seconds < 60) {
+    return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  }
+
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = Math.round(seconds % 60);
+  return `${minutes}m ${remainingSeconds}s`;
+}
+
+function formatTokenCount(tokens: number): string {
+  if (tokens < 1_000) {
+    return `${tokens}`;
+  }
+
+  if (tokens < 1_000_000) {
+    return `${(tokens / 1_000).toFixed(tokens < 10_000 ? 1 : 0)}K`;
+  }
+
+  return `${(tokens / 1_000_000).toFixed(2)}M`;
+}
+
+function formatCostUsd(costUsd: number): string {
+  if (costUsd < 0.01) {
+    return `$${costUsd.toFixed(4)}`;
+  }
+
+  return `$${costUsd.toFixed(2)}`;
+}
+
+function documentStatusLabel(document: ProjectChecklistRunDocumentDetails): string {
+  if (document.status === "QUEUED") {
+    return "Queued";
+  }
+
+  if (document.status === "STARTING_CHECKLIST") {
+    return "Waiting on model capacity";
+  }
+
+  if (document.status === "RUNNING_CHECKLIST") {
+    return `${document.completedQuestions}/${document.totalQuestions} checks persisted`;
+  }
+
+  if (document.status === "CHECKLIST_COMPLETED") {
+    return "Saving checklist output";
+  }
+
+  if (document.status === "MATRIX_PERSISTING") {
+    return "Saving matrix cells";
+  }
+
+  if (document.status === "COMPLETED") {
+    return `${document.completedQuestions}/${document.totalQuestions} checks complete`;
+  }
+
+  return document.failureReason ?? "Failed";
+}
+
+function summarizeTiming(timing: ProjectChecklistRunTimingResponse | null): {
+  capacityWaitMs: number;
+  modelLatencyMs: number;
+  retryCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheTokens: number;
+  estimatedCostUsd: number;
+} {
+  if (!timing) {
+    return {
+      capacityWaitMs: 0,
+      modelLatencyMs: 0,
+      retryCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheTokens: 0,
+      estimatedCostUsd: 0
+    };
+  }
+
+  return timing.waterfall.reduce((summary, item) => {
+    if (item.phaseName === "provider_slot_wait") {
+      summary.capacityWaitMs += item.durationMs ?? 0;
+    } else if (item.phaseName === "provider_latency") {
+      summary.modelLatencyMs += item.durationMs ?? 0;
+      summary.inputTokens += item.inputCount ?? 0;
+      summary.outputTokens += item.outputCount ?? 0;
+      summary.cacheTokens += (item.cacheCreationInputTokens ?? 0) + (item.cacheReadInputTokens ?? 0);
+      summary.estimatedCostUsd += item.estimatedCostUsd ?? 0;
+    } else if (item.phaseName === "provider_retry_count") {
+      summary.retryCount += item.inputCount ?? 0;
+    }
+
+    return summary;
+  }, {
+    capacityWaitMs: 0,
+    modelLatencyMs: 0,
+    retryCount: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheTokens: 0,
+    estimatedCostUsd: 0
+  });
 }
 
 function statusClasses(state: ProjectRunState): string {
@@ -283,23 +505,124 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
+function wait(delayMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, delayMs);
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+async function readGetJsonWithRetry(url: string, options: { signal?: AbortSignal } = {}): Promise<unknown> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const payload = await fetch(url, {
+        cache: "no-store",
+        method: "GET",
+        signal: options.signal
+      }).then(readJson);
+
+      if (!isApiErrorResponse(payload) || payload.code !== "INTERNAL_ERROR") {
+        return payload;
+      }
+
+      lastError = new Error(payload.error);
+    } catch (error) {
+      lastError = error;
+    }
+
+    if (attempt === 0) {
+      await wait(TRANSIENT_GET_RETRY_DELAY_MS);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error("Could not load project checklist data.");
+}
+
+async function fetchProjectChecklistRunList(projectId: string, options: { signal?: AbortSignal } = {}): Promise<ProjectChecklistRunDetails[]> {
+  const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/checklist-runs`, options);
+
+  if (!isApiSuccessResponse(payload, isProjectChecklistRunListResponse)) {
+    throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project checklist run status.");
+  }
+
+  return payload.data.runs;
+}
+
+async function fetchProjectDocumentReadinessCount(projectId: string, options: { signal?: AbortSignal } = {}): Promise<number> {
+  const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/documents`, options);
+
+  if (!isApiSuccessResponse(payload, isProjectDocumentReadinessResponse)) {
+    throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project document readiness.");
+  }
+
+  return countUnreadyProjectDocuments(payload.data);
+}
+
+function hasMeaningfulRunRefresh(
+  currentRuns: ProjectChecklistRunDetails[],
+  refreshedRuns: ProjectChecklistRunDetails[]
+): boolean {
+  const refreshedLatestRun = refreshedRuns[0];
+  if (!refreshedLatestRun) {
+    return false;
+  }
+
+  const currentRun = currentRuns.find((run) => run.id === refreshedLatestRun.id);
+  return (
+    !currentRun ||
+    currentRun.runState !== refreshedLatestRun.runState ||
+    currentRun.status !== refreshedLatestRun.status ||
+    currentRun.completedDocuments !== refreshedLatestRun.completedDocuments ||
+    currentRun.failedDocuments !== refreshedLatestRun.failedDocuments ||
+    currentRun.completedQuestions !== refreshedLatestRun.completedQuestions ||
+    currentRun.verifiedFindingCount !== refreshedLatestRun.verifiedFindingCount ||
+    currentRun.missingEvidenceCount !== refreshedLatestRun.missingEvidenceCount ||
+    currentRun.updatedAt !== refreshedLatestRun.updatedAt
+  );
+}
+
 export function ProjectChecklistRunPanel({
   documentCount,
   initialRuns,
+  notReadyDocumentCount = 0,
   projectId,
   refreshOnMount = true
 }: ProjectChecklistRunPanelProps): JSX.Element {
   const [runs, setRuns] = useState(initialRuns);
+  const [readinessOverride, setReadinessOverride] = useState<{ projectId: string; notReadyDocumentCount: number } | null>(null);
   const [isStarting, setIsStarting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timingByRunId, setTimingByRunId] = useState<Record<string, ProjectChecklistRunTimingResponse>>({});
+  const [timingError, setTimingError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const refreshRequestVersionRef = useRef(0);
+  const timingRequestVersionRef = useRef(0);
   const latestRun = runs[0] ?? null;
   const isRunning = latestRun?.runState === "pending" || latestRun?.runState === "processing";
+  const pollResetKey = latestRun
+    ? [
+        latestRun.id,
+        latestRun.runState,
+        latestRun.status,
+        latestRun.updatedAt,
+        latestRun.completedDocuments,
+        latestRun.failedDocuments,
+        latestRun.completedQuestions
+      ].join(":")
+    : null;
   const canRetryStaleRun = isStalePendingRun(latestRun, nowMs);
   const hasDocuments = documentCount > 0;
-  const canRunChecklist = hasDocuments && !isStarting && (!isRunning || canRetryStaleRun);
+  const currentNotReadyDocumentCount = readinessOverride?.projectId === projectId
+    ? readinessOverride.notReadyDocumentCount
+    : notReadyDocumentCount;
+  const hasUnreadyDocuments = currentNotReadyDocumentCount > 0;
+  const canRunChecklist = hasDocuments && !hasUnreadyDocuments && !isStarting && (!isRunning || canRetryStaleRun);
   const latestProgress = latestRun && latestRun.totalQuestions > 0
     ? Math.min(100, Math.round((latestRun.completedQuestions / latestRun.totalQuestions) * 100))
     : 0;
@@ -310,34 +633,38 @@ export function ProjectChecklistRunPanel({
       : isRunning ? "Checklist running" : latestRun ? "Run checklist again" : "Run checklist for project";
   const buttonTitle = !hasDocuments
     ? "Add project documents before running a project checklist."
+    : hasUnreadyDocuments
+      ? `${currentNotReadyDocumentCount} project document${currentNotReadyDocumentCount === 1 ? " is" : "s are"} still extracting or indexing.`
     : isRunning && !canRetryStaleRun
       ? "A project checklist run is already in progress."
       : undefined;
   const sortedRuns = useMemo(() => runs.slice(0, 5), [runs]);
+  const latestTiming = latestRun ? timingByRunId[latestRun.id] ?? null : null;
+  const timingSummary = useMemo(() => summarizeTiming(latestTiming), [latestTiming]);
+  const visibleDocuments = latestRun?.documents.slice(0, 7) ?? [];
+  const latestRunTimingId = latestRun && latestRun.documents.length > 0 ? latestRun.id : null;
+  const latestRunTimingUpdatedAt = latestRun && latestRun.documents.length > 0 ? latestRun.updatedAt : null;
 
-  const refreshProjectChecklistRuns = useCallback(async (): Promise<void> => {
+  const refreshProjectChecklistRuns = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<void> => {
     const requestVersion = refreshRequestVersionRef.current + 1;
     refreshRequestVersionRef.current = requestVersion;
     setNowMs(Date.now());
     setIsRefreshing(true);
 
     try {
-      const payload = await fetch(`/api/projects/${projectId}/checklist-runs`, {
-        cache: "no-store",
-        method: "GET"
-      }).then(readJson);
+      const refreshedRuns = await fetchProjectChecklistRunList(projectId, options);
 
       if (refreshRequestVersionRef.current !== requestVersion) {
         return;
       }
 
-      if (!isApiSuccessResponse(payload, isProjectChecklistRunListResponse)) {
-        throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project checklist run status.");
-      }
-
-      setRuns(payload.data.runs);
+      setRuns(refreshedRuns);
       setError(null);
     } catch (refreshError: unknown) {
+      if (isAbortError(refreshError)) {
+        throw refreshError;
+      }
+
       if (refreshRequestVersionRef.current === requestVersion) {
         setError(refreshError instanceof Error ? refreshError.message : "Could not load project checklist run status.");
       }
@@ -362,19 +689,93 @@ export function ProjectChecklistRunPanel({
     };
   }, [hasDocuments, refreshOnMount, refreshProjectChecklistRuns]);
 
+  const refreshProjectDocumentReadiness = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<void> => {
+    const refreshedNotReadyDocumentCount = await fetchProjectDocumentReadinessCount(projectId, options);
+    setReadinessOverride({
+      projectId,
+      notReadyDocumentCount: refreshedNotReadyDocumentCount
+    });
+  }, [projectId]);
+
   useEffect(() => {
-    if (!isRunning) {
+    if (!hasDocuments || currentNotReadyDocumentCount === 0) {
       return undefined;
     }
 
-    const interval = window.setInterval(() => {
-      void refreshProjectChecklistRuns();
-    }, POLL_INTERVAL_MS);
+    const refreshTimer = window.setTimeout(() => {
+      void refreshProjectDocumentReadiness();
+    }, 0);
 
     return () => {
-      window.clearInterval(interval);
+      window.clearTimeout(refreshTimer);
     };
-  }, [isRunning, refreshProjectChecklistRuns]);
+  }, [currentNotReadyDocumentCount, hasDocuments, refreshProjectDocumentReadiness]);
+
+  useAdaptivePolling({
+    enabled: hasDocuments && currentNotReadyDocumentCount > 0,
+    baseIntervalMs: POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: POLL_MAX_INTERVAL_MS,
+    resetKey: `${projectId}:${currentNotReadyDocumentCount}`,
+    poll: refreshProjectDocumentReadiness,
+    onError: (refreshError: unknown) => {
+      setError(refreshError instanceof Error ? refreshError.message : "Could not load project document readiness.");
+    }
+  });
+
+  useAdaptivePolling({
+    enabled: isRunning,
+    baseIntervalMs: POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: POLL_MAX_INTERVAL_MS,
+    resetKey: pollResetKey,
+    poll: async ({ signal }) => {
+      await refreshProjectChecklistRuns({ signal });
+    },
+    onError: (refreshError: unknown) => {
+      setError(refreshError instanceof Error ? refreshError.message : "Could not load project checklist run status.");
+    }
+  });
+
+  const refreshLatestRunTiming = useCallback(async (runId: string): Promise<void> => {
+    const requestVersion = timingRequestVersionRef.current + 1;
+    timingRequestVersionRef.current = requestVersion;
+
+    try {
+      const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/checklist-runs/${runId}/timing`);
+
+      if (timingRequestVersionRef.current !== requestVersion) {
+        return;
+      }
+
+      if (!isApiSuccessResponse(payload, isProjectChecklistRunTimingResponse)) {
+        throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project checklist timing.");
+      }
+
+      setTimingByRunId((current) => ({
+        ...current,
+        [runId]: payload.data
+      }));
+      setTimingError(null);
+    } catch (refreshError) {
+      if (timingRequestVersionRef.current === requestVersion) {
+        setTimingError(refreshError instanceof Error ? refreshError.message : "Could not load project checklist timing.");
+      }
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!latestRunTimingId) {
+      return undefined;
+    }
+
+    const refreshTimer = window.setTimeout(() => {
+      void refreshLatestRunTiming(latestRunTimingId);
+    }, 0);
+
+    return () => {
+      window.clearTimeout(refreshTimer);
+      timingRequestVersionRef.current += 1;
+    };
+  }, [latestRunTimingId, latestRunTimingUpdatedAt, refreshLatestRunTiming]);
 
   async function startProjectChecklistRun(): Promise<void> {
     if (!canRunChecklist) {
@@ -402,7 +803,15 @@ export function ProjectChecklistRunPanel({
 
       setRuns((currentRuns) => mergeRun(currentRuns, payload.data.run));
     } catch (startError) {
-      setError(startError instanceof Error ? startError.message : "Could not start project checklist run.");
+      const message = startError instanceof Error ? startError.message : "Could not start project checklist run.";
+      try {
+        const refreshedRuns = await fetchProjectChecklistRunList(projectId);
+        const reconciledRun = hasMeaningfulRunRefresh(runs, refreshedRuns);
+        setRuns(refreshedRuns);
+        setError(reconciledRun ? null : message);
+      } catch {
+        setError(message);
+      }
     } finally {
       setIsStarting(false);
     }
@@ -446,6 +855,12 @@ export function ProjectChecklistRunPanel({
         </p>
       ) : null}
 
+      {hasDocuments && hasUnreadyDocuments ? (
+        <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-[17px] text-amber-800">
+          {currentNotReadyDocumentCount} of {documentCount} project document{documentCount === 1 ? "" : "s"} {currentNotReadyDocumentCount === 1 ? "is" : "are"} still extracting or indexing. Checklist unlocks when indexing completes.
+        </p>
+      ) : null}
+
       {latestRun ? (
         <div className="mt-4 rounded-lg border border-[#eceae6] bg-[#faf9f7] p-3">
           <div className="flex items-center justify-between gap-3 text-[12px]">
@@ -456,6 +871,36 @@ export function ProjectChecklistRunPanel({
             <div className="h-full rounded-full bg-[#111]" style={{ width: `${latestProgress}%` }} />
           </div>
           <p className="mt-2 text-[12px] leading-[17px] text-[#686762]">{formatRunSummary(latestRun)}</p>
+          {visibleDocuments.length > 0 ? (
+            <ul className="mt-3 space-y-1.5">
+              {visibleDocuments.map((document, index) => (
+                <li key={document.id} className="flex items-center justify-between gap-3 rounded-md border border-[#eceae6] bg-white px-2 py-1.5">
+                  <span className="min-w-0 truncate text-[12px] font-medium text-[#3d3c38]">
+                    Document {index + 1}
+                  </span>
+                  <span className={document.status === "FAILED" ? "shrink-0 text-[11px] text-red-700" : document.status === "STARTING_CHECKLIST" ? "shrink-0 text-[11px] text-sky-700" : "shrink-0 text-[11px] text-[#77736d]"}>
+                    {documentStatusLabel(document)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {latestTiming ? (
+            <div className="mt-3 rounded-md border border-[#e5e1da] bg-white px-2 py-1.5 text-[11px] leading-[16px] text-[#686762]">
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                <span>
+                  Model capacity: {timingSummary.capacityWaitMs > 0 ? formatDuration(timingSummary.capacityWaitMs) : "no wait recorded"}
+                </span>
+                <span>Model latency: {formatDuration(timingSummary.modelLatencyMs)}</span>
+                <span>Retries: {timingSummary.retryCount}</span>
+                <span>Input: {formatTokenCount(timingSummary.inputTokens)}</span>
+                <span>Output: {formatTokenCount(timingSummary.outputTokens)}</span>
+                <span>Cache: {formatTokenCount(timingSummary.cacheTokens)}</span>
+                <span>Est. cost: {formatCostUsd(timingSummary.estimatedCostUsd)}</span>
+              </div>
+            </div>
+          ) : null}
+          {timingError ? <p className="mt-2 text-[11px] leading-[16px] text-amber-700">{timingError}</p> : null}
         </div>
       ) : (
         <p className="mt-4 rounded-lg border border-[#eceae6] bg-[#faf9f7] px-3 py-2 text-[12px] leading-[17px] text-[#686762]">

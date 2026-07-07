@@ -14,6 +14,7 @@ export const continueDocumentEmbeddingIndexingFunction = inngest.createFunction(
   async ({ event }) => continueDocumentEmbeddingIndexing({
     documentId: event.data.documentId,
     userId: event.data.userId,
-    processingRunId: event.data.processingRunId
+    processingRunId: event.data.processingRunId,
+    indexingSliceSize: event.data.indexingSliceSize
   })
 );

@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { Clock3, FileText, Folder, FolderOpen, Grid2X2, Settings } from "lucide-react";
+import { usePathname, useRouter } from "next/navigation";
+import { FileText, FolderOpen } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { prefetchRouteHref } from "@/components/route-intent-link";
 
 type AppShellActiveKey = "home" | "projects" | "upload" | "library" | "documents" | "document" | "matrix" | "runs" | "settings";
 
@@ -16,16 +17,11 @@ type AppShellNavigationProps = {
 };
 
 const workspaceNavItems = [
-  { id: "dashboard", href: null, label: "Dashboard", icon: Folder, activeKey: "home", countKey: null, disabled: true },
   { id: "projects", href: "/dashboard/projects", label: "Projects", icon: FolderOpen, activeKey: "projects", countKey: null, disabled: false },
-  { id: "documents", href: "/dashboard/documents", label: "Documents", icon: FileText, activeKey: "documents", countKey: "documents", disabled: false },
-  { id: "matrix", href: "/matrix", label: "MATRIX", icon: Grid2X2, activeKey: "matrix", countKey: null, disabled: false },
-  { id: "runs", href: "/dashboard/runs", label: "Runs", icon: Clock3, activeKey: "runs", countKey: null, disabled: false }
+  { id: "documents", href: "/dashboard/documents", label: "Documents", icon: FileText, activeKey: "documents", countKey: "documents", disabled: false }
 ] as const;
 
-const systemNavItems = [
-  { id: "settings", href: "/settings", label: "Settings", icon: Settings, activeKey: "settings", countKey: null, disabled: false }
-] as const;
+const WARMED_WORKSPACE_HREFS = ["/dashboard/projects", "/dashboard/documents"] as const;
 
 function getActiveFromPath(pathname: string | null, fallbackActive: AppShellActiveKey): AppShellActiveKey {
   if (!pathname) {
@@ -75,7 +71,7 @@ function getActiveFromPath(pathname: string | null, fallbackActive: AppShellActi
   return fallbackActive;
 }
 
-type NavigationItem = (typeof workspaceNavItems)[number] | (typeof systemNavItems)[number];
+type NavigationItem = (typeof workspaceNavItems)[number];
 
 function isNavigationItemActive(active: AppShellActiveKey, item: NavigationItem): boolean {
   return (
@@ -88,12 +84,14 @@ function NavigationLink({
   active,
   item,
   navCounts,
-  onNavigate
+  onNavigate,
+  onPrefetch
 }: {
   active: AppShellActiveKey;
   item: NavigationItem;
   navCounts?: AppShellNavigationProps["navCounts"];
   onNavigate: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  onPrefetch: (href: string) => void;
 }): JSX.Element {
   const Icon = item.icon;
   const isActive = isNavigationItemActive(active, item);
@@ -124,6 +122,9 @@ function NavigationLink({
       key={item.id}
       href={item.href}
       prefetch={false}
+      onFocus={() => onPrefetch(item.href)}
+      onPointerDown={() => onPrefetch(item.href)}
+      onPointerEnter={() => onPrefetch(item.href)}
       onClick={(event) => onNavigate(item.href, event)}
       aria-current={isActive ? "page" : undefined}
       className={className}
@@ -151,8 +152,9 @@ function shouldOptimisticallyNavigate(event: MouseEvent<HTMLAnchorElement>): boo
   );
 }
 
-export function AppShellNavigation({ fallbackActive, navCounts }: AppShellNavigationProps): JSX.Element {
+export function AppShellNavigation({ enableWarmup = false, fallbackActive, navCounts }: AppShellNavigationProps): JSX.Element {
   const pathname = usePathname();
+  const router = useRouter();
   const previousPathname = useRef(pathname);
   const optimisticResetTimer = useRef<number | null>(null);
   const [optimisticPathname, setOptimisticPathname] = useState<string | null>(null);
@@ -164,6 +166,7 @@ export function AppShellNavigation({ fallbackActive, navCounts }: AppShellNaviga
     }
 
     previousPathname.current = pathname;
+
     if (optimisticResetTimer.current !== null) {
       window.clearTimeout(optimisticResetTimer.current);
       optimisticResetTimer.current = null;
@@ -182,8 +185,28 @@ export function AppShellNavigation({ fallbackActive, navCounts }: AppShellNaviga
     }
   }, []);
 
+  useEffect(() => {
+    if (!enableWarmup) {
+      return;
+    }
+
+    const warmupTimer = window.setTimeout(() => {
+      for (const href of WARMED_WORKSPACE_HREFS) {
+        prefetchRouteHref(href, (target) => router.prefetch(target));
+      }
+    }, 0);
+
+    return () => window.clearTimeout(warmupTimer);
+  }, [enableWarmup, router]);
+
+  function prefetchNavigationHref(href: string): void {
+    prefetchRouteHref(href, (target) => router.prefetch(target));
+  }
+
   function handleNavigate(href: string, event: MouseEvent<HTMLAnchorElement>): void {
     if (shouldOptimisticallyNavigate(event)) {
+      prefetchNavigationHref(href);
+
       if (optimisticResetTimer.current !== null) {
         window.clearTimeout(optimisticResetTimer.current);
       }
@@ -203,16 +226,14 @@ export function AppShellNavigation({ fallbackActive, navCounts }: AppShellNaviga
           <p className="mb-3 px-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">Workspace</p>
           <div className="space-y-1">
             {workspaceNavItems.map((item) => (
-              <NavigationLink key={item.id} active={active} item={item} navCounts={navCounts} onNavigate={handleNavigate} />
-            ))}
-          </div>
-        </div>
-
-        <div>
-          <p className="mb-3 px-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">System</p>
-          <div className="space-y-1">
-            {systemNavItems.map((item) => (
-              <NavigationLink key={item.id} active={active} item={item} navCounts={navCounts} onNavigate={handleNavigate} />
+              <NavigationLink
+                key={item.id}
+                active={active}
+                item={item}
+                navCounts={navCounts}
+                onNavigate={handleNavigate}
+                onPrefetch={prefetchNavigationHref}
+              />
             ))}
           </div>
         </div>

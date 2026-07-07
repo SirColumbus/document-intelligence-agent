@@ -1,9 +1,12 @@
 import "@testing-library/jest-dom";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import DocumentsLoading from "@/app/(workspace)/dashboard/documents/loading";
 import { DocumentsTable } from "@/app/(workspace)/dashboard/documents/page";
-import { listDocumentSummariesForUser } from "@/lib/services/document-service";
+import { clearDocumentIntentPrefetchCache } from "@/components/document-intent-link";
+import { listDocumentTableSummariesForUser } from "@/lib/services/document-service";
 import type { DocumentSummary } from "@/types/api";
+
+const mockPrefetch = jest.fn();
 
 jest.mock("next/link", () => ({
   __esModule: true,
@@ -25,23 +28,26 @@ jest.mock("next/link", () => ({
 
 jest.mock("next/navigation", () => ({
   useRouter: () => ({
-    prefetch: jest.fn(),
+    prefetch: mockPrefetch,
     push: jest.fn(),
     refresh: jest.fn()
   })
 }));
 
 jest.mock("@/lib/services/document-service", () => ({
-  listDocumentSummariesForUser: jest.fn()
+  listDocumentTableSummariesForUser: jest.fn()
 }));
 
-const listDocumentSummariesForUserMock = listDocumentSummariesForUser as jest.MockedFunction<typeof listDocumentSummariesForUser>;
+const listDocumentTableSummariesForUserMock = listDocumentTableSummariesForUser as jest.MockedFunction<
+  typeof listDocumentTableSummariesForUser
+>;
 
 const tableState = {
   query: "",
   created: "all",
   status: "all",
-  currentPage: 1
+  after: null,
+  before: null
 } as const;
 
 function buildDocumentSummary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
@@ -77,7 +83,9 @@ function buildDocumentSummary(overrides: Partial<DocumentSummary> = {}): Documen
 }
 
 beforeEach(() => {
-  listDocumentSummariesForUserMock.mockReset();
+  listDocumentTableSummariesForUserMock.mockReset();
+  mockPrefetch.mockReset();
+  clearDocumentIntentPrefetchCache();
 });
 
 test("renders the documents loading state", () => {
@@ -90,7 +98,7 @@ test("renders the documents loading state", () => {
 });
 
 test("renders the empty documents state with upload copy", async () => {
-  listDocumentSummariesForUserMock.mockResolvedValue({
+  listDocumentTableSummariesForUserMock.mockResolvedValue({
     documents: [],
     totalCount: 0,
     hasNextPage: false,
@@ -104,18 +112,19 @@ test("renders the empty documents state with upload copy", async () => {
 
   expect(screen.getByText("No documents yet")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Upload documents" })).toBeInTheDocument();
-  expect(listDocumentSummariesForUserMock).toHaveBeenCalledWith("user_123", {
+  expect(listDocumentTableSummariesForUserMock).toHaveBeenCalledWith("user_123", {
     query: "",
     createdFrom: null,
     status: null,
-    skip: 0,
-    take: 50,
+    after: null,
+    before: null,
+    take: 12,
     includeTotalCount: false
   });
 });
 
 test("links document rows to the canonical document detail route", async () => {
-  listDocumentSummariesForUserMock.mockResolvedValue({
+  listDocumentTableSummariesForUserMock.mockResolvedValue({
     documents: [buildDocumentSummary()],
     totalCount: 1,
     hasNextPage: false,
@@ -128,4 +137,80 @@ test("links document rows to the canonical document detail route", async () => {
   }));
 
   expect(screen.getAllByRole("link", { name: "Open Contract review" })[0]).toHaveAttribute("href", "/dashboard/documents/doc_123");
+});
+
+test("prefetches document detail routes only after user intent", async () => {
+  listDocumentTableSummariesForUserMock.mockResolvedValue({
+    documents: [
+      buildDocumentSummary({ id: "doc_intent_1", displayName: "Intent one" }),
+      buildDocumentSummary({ id: "doc_intent_2", displayName: "Intent two" })
+    ],
+    totalCount: 2,
+    hasNextPage: false,
+    totalCountExact: true
+  });
+
+  render(await DocumentsTable({
+    state: tableState,
+    userId: "user_123"
+  }));
+
+  const firstDocumentLinks = screen.getAllByRole("link", { name: "Open Intent one" });
+  const secondDocumentLinks = screen.getAllByRole("link", { name: "Open Intent two" });
+
+  expect(firstDocumentLinks[0]).toHaveAttribute("data-prefetch", "false");
+  expect(secondDocumentLinks[0]).toHaveAttribute("data-prefetch", "false");
+  expect(mockPrefetch).not.toHaveBeenCalled();
+
+  fireEvent.pointerEnter(firstDocumentLinks[0]);
+  fireEvent.focus(firstDocumentLinks[1]);
+  fireEvent.pointerEnter(secondDocumentLinks[0]);
+
+  expect(mockPrefetch).toHaveBeenCalledTimes(2);
+  expect(mockPrefetch).toHaveBeenCalledWith("/dashboard/documents/doc_intent_1");
+  expect(mockPrefetch).toHaveBeenCalledWith("/dashboard/documents/doc_intent_2");
+});
+
+test("paginates documents in groups of twelve while preserving active filters", async () => {
+  const previousCursor = "eyJ2IjoxLCJjcmVhdGVkQXQiOiIyMDI2LTA2LTE3VDEwOjAwOjAwLjAwMFoiLCJpZCI6ImRvY18wMDEifQ";
+  const nextCursor = "eyJ2IjoxLCJjcmVhdGVkQXQiOiIyMDI2LTA2LTE3VDA5OjAwOjAwLjAwMFoiLCJpZCI6ImRvY18wMTIifQ";
+
+  listDocumentTableSummariesForUserMock.mockResolvedValue({
+    documents: [buildDocumentSummary()],
+    totalCount: 25,
+    hasPreviousPage: true,
+    hasNextPage: true,
+    totalCountExact: false,
+    previousCursor,
+    nextCursor
+  });
+
+  render(await DocumentsTable({
+    state: {
+      query: "invoice",
+      created: "7d",
+      status: "FAILED",
+      after: "current_cursor",
+      before: null
+    },
+    userId: "user_123"
+  }));
+
+  expect(listDocumentTableSummariesForUserMock).toHaveBeenCalledWith("user_123", {
+    query: "invoice",
+    createdFrom: expect.any(Date),
+    status: "FAILED",
+    after: "current_cursor",
+    before: null,
+    take: 12,
+    includeTotalCount: false
+  });
+  expect(screen.getByRole("link", { name: "Previous page" })).toHaveAttribute(
+    "href",
+    `/dashboard/documents?q=invoice&created=7d&status=FAILED&before=${previousCursor}`
+  );
+  expect(screen.getByRole("link", { name: "Next page" })).toHaveAttribute(
+    "href",
+    `/dashboard/documents?q=invoice&created=7d&status=FAILED&after=${nextCursor}`
+  );
 });

@@ -32,6 +32,9 @@ export type WorkflowPhaseTimingCounts = {
   durationMs?: number | null;
   inputCount?: number | null;
   outputCount?: number | null;
+  cacheCreationInputTokens?: number | null;
+  cacheReadInputTokens?: number | null;
+  estimatedCostUsd?: number | null;
   retrievedChunkCount?: number | null;
   citationCount?: number | null;
   findingCount?: number | null;
@@ -125,6 +128,14 @@ function normalizeTelemetryNumber(value: number | null | undefined): number | un
   }
 
   return Math.trunc(value);
+}
+
+function normalizeTelemetryCost(value: number | null | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+
+  return value;
 }
 
 function normalizeTelemetryString(value: string | null | undefined, maxLength: number): string | null {
@@ -227,6 +238,9 @@ function workflowPhaseTimingTelemetryData(
   | "durationMs"
   | "inputCount"
   | "outputCount"
+  | "cacheCreationInputTokens"
+  | "cacheReadInputTokens"
+  | "estimatedCostUsd"
   | "retrievedChunkCount"
   | "citationCount"
   | "findingCount"
@@ -239,6 +253,9 @@ function workflowPhaseTimingTelemetryData(
     durationMs: normalizeTelemetryNumber(input.durationMs),
     inputCount: normalizeTelemetryNumber(input.inputCount),
     outputCount: normalizeTelemetryNumber(input.outputCount),
+    cacheCreationInputTokens: normalizeTelemetryNumber(input.cacheCreationInputTokens),
+    cacheReadInputTokens: normalizeTelemetryNumber(input.cacheReadInputTokens),
+    estimatedCostUsd: normalizeTelemetryCost(input.estimatedCostUsd),
     retrievedChunkCount: normalizeTelemetryNumber(input.retrievedChunkCount),
     citationCount: normalizeTelemetryNumber(input.citationCount),
     findingCount: normalizeTelemetryNumber(input.findingCount),

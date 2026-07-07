@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo } from "react";
 import { createSupabaseBrowserClient } from "@/lib/auth/supabase-browser";
-import { clearSupabaseSession, syncSupabaseSession } from "@/lib/client/auth-session";
+import { syncSupabaseSession } from "@/lib/client/auth-session";
 import type { SupabasePublicConfig } from "@/lib/env";
 
 type SupabaseSessionSyncProps = {
@@ -21,26 +21,20 @@ export function SupabaseSessionSync({ config }: SupabaseSessionSyncProps): null 
       }
 
       if (!data.session) {
-        void clearSupabaseSession();
         return;
       }
 
-      void syncSupabaseSession(data.session.access_token, data.session.refresh_token, data.session.expires_in).catch(() => {
-        void clearSupabaseSession();
-      });
+      void syncSupabaseSession(data.session.access_token, data.session.refresh_token, data.session.expires_in).catch(() => undefined);
     });
 
     const {
       data: { subscription }
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === "SIGNED_OUT" || !session) {
-        void clearSupabaseSession();
         return;
       }
 
-      void syncSupabaseSession(session.access_token, session.refresh_token, session.expires_in).catch(() => {
-        void clearSupabaseSession();
-      });
+      void syncSupabaseSession(session.access_token, session.refresh_token, session.expires_in).catch(() => undefined);
     });
 
     return () => {

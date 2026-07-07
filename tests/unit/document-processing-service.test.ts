@@ -15,6 +15,7 @@ import {
   saveDocumentMetadataExtraction,
   saveDocumentMetadataExtractionDocumentType,
   saveDocumentProcessingText,
+  skipDocumentProcessingStage,
   startDocumentProcessingStage,
   type RecoverableDocumentProcessingRun
 } from "@/lib/services/document-service";
@@ -22,6 +23,7 @@ import { detectDocumentTypeFromText, extractStructuredFieldsForDocumentType } fr
 import { extractRawText } from "@/lib/services/ocr-service";
 import {
   continueDocumentMetadataExtraction,
+  EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE,
   continueDocumentEmbeddingIndexing,
   processDocument,
   recoverDocumentProcessingRuns
@@ -33,7 +35,7 @@ import {
   replaceDocumentChunks,
   type ChunkingTransactionClient
 } from "@/lib/services/chunking-service";
-import { indexDocumentChunks } from "@/lib/services/rag-service";
+import { getDocumentEmbeddingIndexingProgress, indexDocumentChunks } from "@/lib/services/rag-service";
 import { logServerError, logServerInfo } from "@/lib/server/logger";
 
 jest.mock("@/lib/services/audit-service", () => ({
@@ -58,6 +60,7 @@ jest.mock("@/lib/services/document-service", () => {
     saveDocumentMetadataExtraction: jest.fn(),
     saveDocumentMetadataExtractionDocumentType: jest.fn(),
     saveDocumentProcessingText: jest.fn(),
+    skipDocumentProcessingStage: jest.fn(),
     startDocumentProcessingStage: jest.fn()
   };
 });
@@ -72,6 +75,7 @@ jest.mock("@/lib/services/ocr-service", () => ({
 }));
 
 jest.mock("@/lib/services/rag-service", () => ({
+  getDocumentEmbeddingIndexingProgress: jest.fn(),
   indexDocumentChunks: jest.fn()
 }));
 
@@ -109,12 +113,14 @@ const markProcessingRunFailedMock = markProcessingRunFailed as jest.MockedFuncti
 const saveDocumentMetadataExtractionDocumentTypeMock = saveDocumentMetadataExtractionDocumentType as jest.MockedFunction<typeof saveDocumentMetadataExtractionDocumentType>;
 const saveDocumentMetadataExtractionMock = saveDocumentMetadataExtraction as jest.MockedFunction<typeof saveDocumentMetadataExtraction>;
 const saveDocumentProcessingTextMock = saveDocumentProcessingText as jest.MockedFunction<typeof saveDocumentProcessingText>;
+const skipDocumentProcessingStageMock = skipDocumentProcessingStage as jest.MockedFunction<typeof skipDocumentProcessingStage>;
 const startDocumentProcessingStageMock = startDocumentProcessingStage as jest.MockedFunction<typeof startDocumentProcessingStage>;
 const detectDocumentTypeFromTextMock = detectDocumentTypeFromText as jest.MockedFunction<typeof detectDocumentTypeFromText>;
 const extractStructuredFieldsForDocumentTypeMock = extractStructuredFieldsForDocumentType as jest.MockedFunction<typeof extractStructuredFieldsForDocumentType>;
 const extractRawTextMock = extractRawText as jest.MockedFunction<typeof extractRawText>;
 const prepareDocumentChunksMock = prepareDocumentChunks as jest.MockedFunction<typeof prepareDocumentChunks>;
 const replaceDocumentChunksMock = replaceDocumentChunks as jest.MockedFunction<typeof replaceDocumentChunks>;
+const getDocumentEmbeddingIndexingProgressMock = getDocumentEmbeddingIndexingProgress as jest.MockedFunction<typeof getDocumentEmbeddingIndexingProgress>;
 const indexDocumentChunksMock = indexDocumentChunks as jest.MockedFunction<typeof indexDocumentChunks>;
 const enqueueDocumentEmbeddingIndexingMock = enqueueDocumentEmbeddingIndexing as jest.MockedFunction<typeof enqueueDocumentEmbeddingIndexing>;
 const enqueueDocumentMetadataExtractionMock = enqueueDocumentMetadataExtraction as jest.MockedFunction<typeof enqueueDocumentMetadataExtraction>;
@@ -196,6 +202,7 @@ function buildProcessingClaim(
     document: buildDocument({ status: "PROCESSING", processingRunId: "run_123" }),
     processingRunId: "run_123",
     previousStatus: "PENDING",
+    previousFailureReason: null,
     queueStartedAt: new Date("2026-06-17T00:00:00.000Z"),
     workerClaimedAt: new Date("2026-06-17T00:00:05.000Z"),
     ...overrides
@@ -222,6 +229,8 @@ beforeEach(() => {
   saveDocumentMetadataExtractionDocumentTypeMock.mockResolvedValue(buildDocument({ status: "PROCESSING" }));
   saveDocumentMetadataExtractionMock.mockReset();
   saveDocumentProcessingTextMock.mockReset();
+  skipDocumentProcessingStageMock.mockReset();
+  skipDocumentProcessingStageMock.mockResolvedValue(undefined);
   startDocumentProcessingStageMock.mockReset();
   startDocumentProcessingStageMock.mockResolvedValue(undefined);
   detectDocumentTypeFromTextMock.mockReset();
@@ -230,6 +239,12 @@ beforeEach(() => {
   extractRawTextMock.mockReset();
   prepareDocumentChunksMock.mockReset();
   replaceDocumentChunksMock.mockReset();
+  getDocumentEmbeddingIndexingProgressMock.mockReset();
+  getDocumentEmbeddingIndexingProgressMock.mockResolvedValue({
+    totalChunkCount: 0,
+    unembeddedChunkCount: 0,
+    indexedChunkCount: 0
+  });
   indexDocumentChunksMock.mockReset();
   enqueueDocumentEmbeddingIndexingMock.mockReset();
   enqueueDocumentEmbeddingIndexingMock.mockResolvedValue({
@@ -366,18 +381,60 @@ describe("processDocument", () => {
       userId: "user_123",
       processingRunId: "run_123"
     });
-    expect(enqueueDocumentMetadataExtractionMock).toHaveBeenCalledWith({
-      documentId: "doc_123",
-      userId: "user_123",
-      processingRunId: "run_123"
-    });
-    expect(enqueueDocumentEmbeddingIndexingMock.mock.invocationCallOrder[0]).toBeLessThan(
-      enqueueDocumentMetadataExtractionMock.mock.invocationCallOrder[0] ?? 0
-    );
+    expect(enqueueDocumentMetadataExtractionMock).not.toHaveBeenCalled();
     expect(markProcessingRunExtractedMock).not.toHaveBeenCalled();
     expect(recordAuditEventMock).not.toHaveBeenCalledWith(expect.objectContaining({
       action: "EXTRACTION_COMPLETED"
     }));
+  });
+
+  it("resumes failed embedding indexing without replacing existing chunks", async () => {
+    claimDocumentForProcessingMock.mockResolvedValue(buildProcessingClaim({
+      document: buildDocument({ status: "PROCESSING", processingRunId: "run_retry" }),
+      processingRunId: "run_retry",
+      previousStatus: "FAILED",
+      previousFailureReason: "Embedding indexing failed. Please retry document processing."
+    }));
+    getDocumentEmbeddingIndexingProgressMock.mockResolvedValue({
+      totalChunkCount: 398,
+      unembeddedChunkCount: 75,
+      indexedChunkCount: 323
+    });
+
+    await expect(processDocument({
+      documentId: "doc_123",
+      userId: "user_123",
+      processingRunId: "run_retry"
+    })).resolves.toEqual({
+      documentId: "doc_123",
+      status: "PROCESSING"
+    });
+
+    expect(getDocumentEmbeddingIndexingProgressMock).toHaveBeenCalledWith("doc_123");
+    expect(extractRawTextMock).not.toHaveBeenCalled();
+    expect(prepareDocumentChunksMock).not.toHaveBeenCalled();
+    expect(saveDocumentProcessingTextMock).not.toHaveBeenCalled();
+    expect(replaceDocumentChunksMock).not.toHaveBeenCalled();
+    expect(skipDocumentProcessingStageMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      processingRunId: "run_retry",
+      stage: "TEXT_EXTRACTION"
+    });
+    expect(skipDocumentProcessingStageMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      processingRunId: "run_retry",
+      stage: "CHUNKING",
+      metrics: {
+        chunkCount: 398,
+        indexedChunkCount: 323
+      }
+    });
+    expect(enqueueDocumentEmbeddingIndexingMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      userId: "user_123",
+      processingRunId: "run_retry",
+      indexingSliceSize: EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE
+    });
   });
 
   it("continues embedding indexing and marks the processing run extracted when all chunks are indexed", async () => {
@@ -467,6 +524,14 @@ describe("processDocument", () => {
         structuredExtractionStatus: "COMPLETED"
       }
     });
+    expect(enqueueDocumentMetadataExtractionMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      userId: "user_123",
+      processingRunId: "run_123"
+    });
+    expect(markProcessingRunExtractedMock.mock.invocationCallOrder[0]).toBeLessThan(
+      enqueueDocumentMetadataExtractionMock.mock.invocationCallOrder[0] ?? 0
+    );
   });
 
   it("marks the processing run failed when embedding indexing cannot be queued", async () => {
@@ -515,33 +580,39 @@ describe("processDocument", () => {
     expect(enqueueDocumentMetadataExtractionMock).not.toHaveBeenCalled();
   });
 
-  it("keeps indexing queued when optional metadata extraction cannot be queued", async () => {
-    claimDocumentForProcessingMock.mockResolvedValue(buildProcessingClaim({
-      document: buildDocument({ status: "PROCESSING", processingRunId: "run_123" }),
+  it("keeps checklist-ready documents extracted when optional metadata extraction cannot be queued", async () => {
+    getCurrentProcessingRunDocumentMock.mockResolvedValue({
+      id: "doc_123",
+      userId: "user_123",
+      status: "PROCESSING",
       processingRunId: "run_123",
-      previousStatus: "PENDING"
-    }));
-    extractRawTextMock.mockResolvedValue({
-      rawText: "signed contract text",
+      documentType: "UNKNOWN",
       pageCount: 1,
-      ocrProvider: "PDF_PARSE",
-      confidence: 0.95
+      extraction: null
     });
-    prepareDocumentChunksMock.mockReturnValue([
-      { content: "signed contract text", pageNumber: 1, section: "Passage 1", position: 0 }
-    ]);
-    saveDocumentProcessingTextMock.mockResolvedValue(buildDocument({ status: "PROCESSING" }));
+    indexDocumentChunksMock.mockResolvedValue(buildIndexingResult({
+      indexedChunkCount: 1,
+      newlyIndexedChunkCount: 1,
+      totalChunkCount: 1,
+      sliceChunkCount: 1
+    }));
+    markProcessingRunExtractedMock.mockResolvedValue(buildDocument({ status: "EXTRACTED" }));
     enqueueDocumentMetadataExtractionMock.mockRejectedValue(new Error("Inngest unavailable"));
 
-    await expect(processDocument({
+    await expect(continueDocumentEmbeddingIndexing({
       documentId: "doc_123",
-      userId: "user_123"
+      userId: "user_123",
+      processingRunId: "run_123"
     })).resolves.toEqual({
       documentId: "doc_123",
-      status: "PROCESSING"
+      status: "EXTRACTED"
     });
 
-    expect(enqueueDocumentEmbeddingIndexingMock).toHaveBeenCalledWith({
+    expect(markProcessingRunExtractedMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      processingRunId: "run_123"
+    });
+    expect(enqueueDocumentMetadataExtractionMock).toHaveBeenCalledWith({
       documentId: "doc_123",
       userId: "user_123",
       processingRunId: "run_123"
@@ -560,6 +631,78 @@ describe("processDocument", () => {
     expect(recordAuditEventMock).not.toHaveBeenCalledWith(expect.objectContaining({
       action: "EXTRACTION_FAILED"
     }));
+  });
+
+  it("continues failed embedding retries in bounded recovery slices until all chunks are indexed", async () => {
+    getCurrentProcessingRunDocumentMock.mockResolvedValue({
+      id: "doc_123",
+      userId: "user_123",
+      status: "PROCESSING",
+      processingRunId: "run_retry",
+      documentType: "REPORT",
+      pageCount: 118,
+      extraction: null
+    });
+    indexDocumentChunksMock
+      .mockResolvedValueOnce(buildIndexingResult({
+        provider: "jina",
+        indexedChunkCount: 355,
+        newlyIndexedChunkCount: 32,
+        remainingUnembeddedChunkCount: 43,
+        totalChunkCount: 398,
+        sliceChunkCount: 32
+      }))
+      .mockResolvedValueOnce(buildIndexingResult({
+        provider: "jina",
+        indexedChunkCount: 387,
+        newlyIndexedChunkCount: 32,
+        remainingUnembeddedChunkCount: 11,
+        totalChunkCount: 398,
+        sliceChunkCount: 32
+      }))
+      .mockResolvedValueOnce(buildIndexingResult({
+        provider: "jina",
+        indexedChunkCount: 398,
+        newlyIndexedChunkCount: 11,
+        remainingUnembeddedChunkCount: 0,
+        totalChunkCount: 398,
+        sliceChunkCount: 11
+      }));
+    markProcessingRunExtractedMock.mockResolvedValue(buildDocument({ status: "EXTRACTED" }));
+
+    await expect(continueDocumentEmbeddingIndexing({
+      documentId: "doc_123",
+      userId: "user_123",
+      processingRunId: "run_retry",
+      indexingSliceSize: EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE
+    })).resolves.toEqual({
+      documentId: "doc_123",
+      status: "EXTRACTED"
+    });
+
+    expect(indexDocumentChunksMock).toHaveBeenCalledTimes(3);
+    for (const call of indexDocumentChunksMock.mock.calls) {
+      expect(call[0]).toEqual({
+        documentId: "doc_123",
+        limit: EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE,
+        onBatchIndexed: expect.any(Function)
+      });
+    }
+    expect(completeDocumentProcessingStageMock).toHaveBeenCalledWith(expect.objectContaining({
+      documentId: "doc_123",
+      processingRunId: "run_retry",
+      stage: "EMBEDDING_INDEXING",
+      metrics: expect.objectContaining({
+        provider: "jina",
+        chunkCount: 398,
+        indexedChunkCount: 398,
+        durationMs: expect.any(Number)
+      })
+    }));
+    expect(markProcessingRunExtractedMock).toHaveBeenCalledWith({
+      documentId: "doc_123",
+      processingRunId: "run_retry"
+    });
   });
 
   it("marks the processing run failed when chunk embedding indexing fails", async () => {
@@ -898,6 +1041,25 @@ describe("processDocument", () => {
         processingRunId: "run_123"
       }
     );
+  });
+
+  it("skips duplicate metadata continuation events after the metadata stage is no longer recoverable", async () => {
+    getDocumentMetadataExtractionRunMock.mockResolvedValue(null);
+
+    await expect(continueDocumentMetadataExtraction({
+      documentId: "doc_123",
+      userId: "user_123",
+      processingRunId: "run_123"
+    })).resolves.toEqual({
+      documentId: "doc_123",
+      status: "SKIPPED"
+    });
+
+    expect(detectDocumentTypeFromTextMock).not.toHaveBeenCalled();
+    expect(extractStructuredFieldsForDocumentTypeMock).not.toHaveBeenCalled();
+    expect(saveDocumentMetadataExtractionDocumentTypeMock).not.toHaveBeenCalled();
+    expect(saveDocumentMetadataExtractionMock).not.toHaveBeenCalled();
+    expect(markProcessingRunFailedMock).not.toHaveBeenCalled();
   });
 
   it("skips documents that are not allowed to start processing", async () => {

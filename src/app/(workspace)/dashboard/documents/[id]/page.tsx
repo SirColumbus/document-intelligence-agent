@@ -11,16 +11,19 @@ type DocumentDetailPageProps = {
   }>;
 };
 
+export const unstable_dynamicStaleTime = 300;
+
 export default async function DocumentDetailPage({ params }: DocumentDetailPageProps): Promise<JSX.Element> {
-  const { id } = await params;
-  const user = await getCurrentUser();
+  const [{ id }, user] = await Promise.all([params, getCurrentUser()]);
   if (!user) {
     redirect("/auth?mode=login");
   }
 
   const document = await (async () => {
     try {
-      return await getOwnedDocumentWorkspaceShell(id, user.id);
+      return await getOwnedDocumentWorkspaceShell(id, user.id, {
+        allowIndexedChunkCountFallback: false
+      });
     } catch (error) {
       if (error instanceof AppError && error.code === "NOT_FOUND") {
         notFound();

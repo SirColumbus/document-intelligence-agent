@@ -199,9 +199,11 @@ model Document {
   @@index([userId, createdAt])
   @@index([userId, status])
   @@index([userId, status, createdAt])
+  @@index([userId, status, archivedAt, createdAt, id])
   @@index([userId, status, updatedAt])
   @@index([userId, projectId])
   @@index([userId, archivedAt, createdAt])
+  @@index([userId, archivedAt, createdAt, id])
 }
 
 model Project {
@@ -243,6 +245,7 @@ model ProjectDocument {
   @@index([userId, documentId])
   @@index([projectId, createdAt])
   @@index([documentId])
+  @@index([documentId, createdAt])
 }
 
 model DocumentProcessingStage {
@@ -263,6 +266,7 @@ model DocumentProcessingStage {
 
   @@unique([documentId, processingRunId, stage])
   @@index([documentId, processingRunId, updatedAt])
+  @@index([documentId, updatedAt, createdAt])
   @@index([stage, status, heartbeatAt])
 }
 
@@ -312,6 +316,7 @@ model Artifact {
 
   @@unique([documentId, type])
   @@index([documentId])
+  @@index([documentId, createdAt])
 }
 
 model ArtifactVersion {
@@ -462,6 +467,7 @@ model ChecklistRun {
   projectRunDocuments  ProjectChecklistRunDocument[]
 
   @@index([documentId, createdAt])
+  @@index([documentId, userId, createdAt])
   @@index([userId, createdAt])
   @@index([status, createdAt])
   @@index([status, lockExpiresAt])
@@ -570,6 +576,7 @@ model ChecklistFinding {
   projectMatrixCells    ProjectMatrixCell[]
 
   @@unique([runId, questionId])
+  @@index([runId, documentId, id])
   @@index([documentId, status])
   @@index([documentId, executionStatus])
   @@index([reviewerStatus, updatedAt])
@@ -669,6 +676,8 @@ model ChecklistFindingCitation {
   createdAt        DateTime         @default(now())
 
   @@unique([findingId, citationIndex])
+  @@index([findingId, documentId, citationIndex])
+  @@index([documentId, verified, findingId])
   @@index([documentId])
   @@index([chunkId])
 }
@@ -736,6 +745,9 @@ model WorkflowPhaseTiming {
   durationMs           Int?
   inputCount           Int?
   outputCount          Int?
+  cacheCreationInputTokens Int?
+  cacheReadInputTokens Int?
+  estimatedCostUsd     Float?
   retrievedChunkCount  Int?
   citationCount        Int?
   findingCount         Int?

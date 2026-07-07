@@ -238,17 +238,19 @@ test("returns Voyage embedding config when all embedding values are present", ()
   });
 });
 
-test("defaults to Voyage as embedding provider A", () => {
+test("defaults to Jina as the production embedding provider", () => {
   delete process.env.EMBEDDING_PROVIDER;
-  process.env.VOYAGE_API_KEY = "voyage-key";
-  process.env.VOYAGE_EMBEDDING_MODEL = "voyage-4-lite";
-  process.env.VOYAGE_EMBEDDING_DIMENSIONS = String(DATABASE_EMBEDDING_VECTOR_DIMENSIONS);
+  process.env.JINA_API_KEY = "jina-key";
+  process.env.JINA_EMBEDDING_ENDPOINT = "https://api.jina.ai/v1/embeddings";
+  process.env.JINA_EMBEDDING_MODEL = "jina-embeddings-v3";
+  process.env.JINA_EMBEDDING_DIMENSIONS = String(DATABASE_EMBEDDING_VECTOR_DIMENSIONS);
 
-  expect(getEmbeddingProviderId()).toBe("voyage");
+  expect(getEmbeddingProviderId()).toBe("jina");
   expect(requireEmbeddingProviderConfig()).toEqual({
-    provider: "voyage",
-    apiKey: "voyage-key",
-    model: "voyage-4-lite",
+    provider: "jina",
+    apiKey: "jina-key",
+    endpoint: "https://api.jina.ai/v1/embeddings",
+    model: "jina-embeddings-v3",
     dimensions: DATABASE_EMBEDDING_VECTOR_DIMENSIONS
   });
 });

@@ -8,17 +8,25 @@ type DocumentIntentLinkProps = Omit<ComponentProps<typeof Link>, "prefetch">;
 
 const prefetchedDocumentHrefs = new Set<string>();
 
+export function clearDocumentIntentPrefetchCache(): void {
+  prefetchedDocumentHrefs.clear();
+}
+
+export function prefetchDocumentHref(href: string, prefetch: (href: string) => void): void {
+  if (prefetchedDocumentHrefs.has(href)) {
+    return;
+  }
+
+  prefetchedDocumentHrefs.add(href);
+  prefetch(href);
+}
+
 export function DocumentIntentLink({ href, onFocus, onPointerDown, onPointerEnter, ...props }: DocumentIntentLinkProps): JSX.Element {
   const router = useRouter();
 
   function prefetchDocument(): void {
     if (typeof href === "string") {
-      if (prefetchedDocumentHrefs.has(href)) {
-        return;
-      }
-
-      prefetchedDocumentHrefs.add(href);
-      router.prefetch(href);
+      prefetchDocumentHref(href, (target) => router.prefetch(target));
     }
   }
 

@@ -10,6 +10,7 @@ import { listProjectSummariesForUser, type ProjectSortFilter } from "@/lib/servi
 import type { ProjectSummary } from "@/types/api";
 
 export const dynamic = "force-dynamic";
+export const unstable_dynamicStaleTime = 300;
 
 const PROJECTS_PAGE_SIZE = 100;
 const DEFAULT_PROJECT_DESCRIPTION =
@@ -216,24 +217,22 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps):
 
   return (
     <main className="min-h-screen bg-white text-[#171717]" aria-label="Projects and Libraries">
-      <section className="px-[55px] pb-10 pt-20 max-md:px-5">
-        <div className="mx-auto w-full max-w-[1280px]">
-          <div className="flex items-start justify-between gap-6">
-            <div>
-              <h1 className="text-[25px] font-semibold leading-[1.15] tracking-[-0.015em] text-[#171717]">Projects</h1>
-              <p className="mt-3 text-sm leading-none text-[#8a8a8a]">Create and manage project libraries.</p>
-            </div>
-            <CreateProjectDialog
-              buttonClassName="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[#111] px-4 text-sm font-semibold text-white transition hover:bg-[#2a2a2a] focus:outline-none focus:ring-2 focus:ring-[#777]"
-              buttonLabel="New project"
-              showButtonIcon={false}
-            />
+      <section className="px-[55px] pb-10 pt-7 max-md:px-5">
+        <div className="flex items-start justify-between gap-6">
+          <div>
+            <h1 className="text-[25px] font-semibold leading-[1.15] tracking-[-0.015em] text-[#171717]">Projects</h1>
+            <p className="mt-3 text-sm leading-none text-[#8a8a8a]">Create and manage project libraries.</p>
           </div>
-
-          <ProjectFilterBar query={query} sort={sort} />
-
-          {await ProjectResults({ query, sort, userId: user.id })}
+          <CreateProjectDialog
+            buttonClassName="inline-flex h-8 shrink-0 items-center justify-center rounded-lg bg-[#111] px-4 text-sm font-semibold text-white transition hover:bg-[#2a2a2a] focus:outline-none focus:ring-2 focus:ring-[#777]"
+            buttonLabel="New project"
+            showButtonIcon={false}
+          />
         </div>
+
+        <ProjectFilterBar query={query} sort={sort} />
+
+        {await ProjectResults({ query, sort, userId: user.id })}
       </section>
     </main>
   );

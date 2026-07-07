@@ -127,6 +127,7 @@ function buildDocumentDetails(overrides: Partial<DocumentDetails> = {}): Documen
     fileName: "contract.pdf",
     displayName: "Contract review",
     description: null,
+    project: null,
     mimeType: "application/pdf",
     sizeBytes: 8,
     documentType: "CONTRACT",

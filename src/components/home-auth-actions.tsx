@@ -5,7 +5,7 @@ import { ArrowRight } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { createSupabaseBrowserClient } from "@/lib/auth/supabase-browser";
-import { clearSupabaseSession, syncSupabaseSession } from "@/lib/client/auth-session";
+import { syncSupabaseSession } from "@/lib/client/auth-session";
 import type { SupabasePublicConfig } from "@/lib/env";
 
 type AuthStatus = "anonymous" | "authenticated" | "checking";
@@ -35,10 +35,13 @@ function getLoadingPlaceholder(variant: HomeAuthActionsVariant): JSX.Element {
   return <div aria-hidden="true" className={className} />;
 }
 
-async function syncVerifiedSession(session: Session | null): Promise<AuthStatus> {
+function getMissingBrowserSessionStatus(initialAuthenticated: boolean): AuthStatus {
+  return initialAuthenticated ? "authenticated" : "anonymous";
+}
+
+async function syncVerifiedSession(session: Session | null, initialAuthenticated: boolean): Promise<AuthStatus> {
   if (!session) {
-    await clearSupabaseSession();
-    return "anonymous";
+    return getMissingBrowserSessionStatus(initialAuthenticated);
   }
 
   await syncSupabaseSession(session.access_token, session.refresh_token, session.expires_in);
@@ -66,18 +69,16 @@ export function HomeAuthActions({ config, initialAuthenticated, variant }: HomeA
     let isMounted = true;
 
     function applyVerifiedSession(session: Session | null): void {
-      void syncVerifiedSession(session)
+      void syncVerifiedSession(session, initialAuthenticated)
         .then((nextStatus) => {
           if (isMounted) {
             setStatus(nextStatus);
           }
         })
         .catch(() => {
-          void clearSupabaseSession().finally(() => {
-            if (isMounted) {
-              setStatus("anonymous");
-            }
-          });
+          if (isMounted) {
+            setStatus(getMissingBrowserSessionStatus(initialAuthenticated));
+          }
         });
     }
 
@@ -86,18 +87,25 @@ export function HomeAuthActions({ config, initialAuthenticated, variant }: HomeA
         applyVerifiedSession(session);
       })
       .catch(() => {
-        void clearSupabaseSession().finally(() => {
-          if (isMounted) {
-            setStatus("anonymous");
-          }
-        });
+        if (isMounted) {
+          setStatus(getMissingBrowserSessionStatus(initialAuthenticated));
+        }
       });
 
     const {
       data: { subscription }
     } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_OUT" || !session) {
-        applyVerifiedSession(null);
+      if (event === "SIGNED_OUT") {
+        if (isMounted) {
+          setStatus("anonymous");
+        }
+        return;
+      }
+
+      if (!session) {
+        if (isMounted) {
+          setStatus(getMissingBrowserSessionStatus(initialAuthenticated));
+        }
         return;
       }
 
@@ -108,7 +116,7 @@ export function HomeAuthActions({ config, initialAuthenticated, variant }: HomeA
       isMounted = false;
       subscription.unsubscribe();
     };
-  }, [supabase]);
+  }, [initialAuthenticated, supabase]);
 
   if (status === "checking") {
     return getLoadingPlaceholder(variant);

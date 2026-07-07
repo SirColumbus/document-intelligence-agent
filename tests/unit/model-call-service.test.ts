@@ -179,6 +179,79 @@ describe("model-call-service", () => {
     expect(queryRawMock).not.toHaveBeenCalled();
   });
 
+  it("emits sanitized provider timing telemetry for successful calls", async () => {
+    const onTelemetry = jest.fn();
+    mockMessagesCreate.mockResolvedValueOnce(claudeText("{\"ok\":true}"));
+
+    await expect(createAnthropicMessage({
+      ...modelRequest(),
+      onTelemetry
+    })).resolves.toMatchObject({
+      type: "message"
+    });
+
+    expect(onTelemetry).toHaveBeenCalledWith(expect.objectContaining({
+      provider: "anthropic",
+      operation: "structured_extraction",
+      model: "claude-sonnet-4-6",
+      slotWaitMs: expect.any(Number),
+      cooldownWaitMs: expect.any(Number),
+      providerLatencyMs: expect.any(Number),
+      inputTokens: 1,
+      outputTokens: 1,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: null,
+      estimatedCostUsd: 0.000018,
+      retryCount: 0,
+      status: "completed",
+      providerStatus: null
+    }));
+    expect(JSON.stringify(onTelemetry.mock.calls)).not.toContain("Return JSON.");
+  });
+
+  it("emits sanitized failed provider timing telemetry for app-level provider errors", async () => {
+    const onTelemetry = jest.fn();
+    mockMessagesCreate.mockRejectedValueOnce(new AppError("Provider unavailable with raw details.", "PROCESSING_FAILED", 502));
+
+    await expect(createAnthropicMessage({
+      ...modelRequest(),
+      onTelemetry
+    })).rejects.toMatchObject({
+      message: "Model provider request failed. Please retry document processing.",
+      code: "PROCESSING_FAILED",
+      status: 502
+    } satisfies Partial<AppError>);
+
+    expect(onTelemetry).toHaveBeenCalledWith(expect.objectContaining({
+      provider: "anthropic",
+      operation: "structured_extraction",
+      model: "claude-sonnet-4-6",
+      providerLatencyMs: expect.any(Number),
+      inputTokens: null,
+      outputTokens: null,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: null,
+      estimatedCostUsd: null,
+      retryCount: 0,
+      status: "failed",
+      providerStatus: 502
+    }));
+    expect(JSON.stringify(onTelemetry.mock.calls)).not.toContain("Provider unavailable with raw details.");
+    expect(JSON.stringify(onTelemetry.mock.calls)).not.toContain("Return JSON.");
+    expect(logServerErrorMock).toHaveBeenCalledWith(
+      "Anthropic model provider request failed.",
+      expect.objectContaining({
+        message: "Model provider request failed. Please retry document processing."
+      }),
+      expect.objectContaining({
+        provider: "anthropic",
+        operation: "structured_extraction",
+        status: 502
+      })
+    );
+    expect(JSON.stringify(logServerErrorMock.mock.calls)).not.toContain("Provider unavailable with raw details.");
+  });
+
   it("retries rate limits after provider cooldown without logging prompts", async () => {
     jest.useFakeTimers();
     mockMessagesCreate

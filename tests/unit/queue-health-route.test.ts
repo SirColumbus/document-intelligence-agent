@@ -79,20 +79,6 @@ describe("queue health route", () => {
         }
       },
       {
-        id: "recover-document-processing",
-        trigger: {
-          type: "cron",
-          schedule: "*/5 * * * *"
-        }
-      },
-      {
-        id: "dispatch-document-processing-queue-outbox",
-        trigger: {
-          type: "cron",
-          schedule: "* * * * *"
-        }
-      },
-      {
         id: "dispatch-requested-document-processing-queue-outbox",
         trigger: {
           type: "event",
@@ -120,14 +106,8 @@ describe("queue health route", () => {
           name: "checklist/project-document-run.requested"
         }
       },
-      {
-        id: "storage-cleanup",
-        trigger: {
-          type: "cron",
-          schedule: "*/15 * * * *"
-        }
-      }
     ]);
+    expect(body.data?.registeredFunctions?.some((registration) => registration.trigger?.type === "cron")).toBe(false);
     expect(body.data?.fallbackBehaviors).toContainEqual({
       operation: "document.retry",
       queueFailureBehavior: "local-direct"

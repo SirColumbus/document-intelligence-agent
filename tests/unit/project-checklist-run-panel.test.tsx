@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProjectChecklistRunPanel } from "@/components/project-checklist-run-panel";
-import type { ProjectChecklistRunDetails, ProjectChecklistRunDocumentDetails } from "@/types/api";
+import type { ProjectChecklistRunDetails, ProjectChecklistRunDocumentDetails, ProjectChecklistRunTimingResponse } from "@/types/api";
 
 const fetchMock = jest.fn();
 
@@ -72,20 +72,158 @@ function buildProjectRunDocument(overrides: Partial<ProjectChecklistRunDocumentD
   };
 }
 
+function buildProjectTiming(overrides: Partial<ProjectChecklistRunTimingResponse> = {}): ProjectChecklistRunTimingResponse {
+  return {
+    projectId: "project_123",
+    totalDocuments: 2,
+    completedDocuments: 1,
+    failedDocuments: 0,
+    runId: "project_run_123",
+    status: "RUNNING",
+    startedAt: "2026-06-29T12:00:00.000Z",
+    completedAt: null,
+    failedAt: null,
+    runElapsedMs: 150_000,
+    recordedDurationMs: 2_700,
+    phaseCount: 3,
+    runningPhaseCount: 0,
+    completedPhaseCount: 3,
+    failedPhaseCount: 0,
+    waterfall: [
+      {
+        id: "timing_capacity",
+        phaseType: "CHECKLIST_RUN",
+        phaseName: "provider_slot_wait",
+        status: "COMPLETED",
+        startedAt: "2026-06-29T12:00:00.000Z",
+        completedAt: "2026-06-29T12:00:00.700Z",
+        failedAt: null,
+        durationMs: 700,
+        inputCount: null,
+        outputCount: null,
+        cacheCreationInputTokens: null,
+        cacheReadInputTokens: null,
+        estimatedCostUsd: null,
+        retrievedChunkCount: null,
+        citationCount: null,
+        findingCount: null,
+        documentCount: null,
+        questionCount: null,
+        provider: "anthropic",
+        model: "claude-test",
+        errorClass: null,
+        errorCode: null
+      },
+      {
+        id: "timing_latency",
+        phaseType: "CHECKLIST_RUN",
+        phaseName: "provider_latency",
+        status: "COMPLETED",
+        startedAt: "2026-06-29T12:00:00.700Z",
+        completedAt: "2026-06-29T12:00:02.700Z",
+        failedAt: null,
+        durationMs: 2_000,
+        inputCount: 1_200,
+        outputCount: 180,
+        cacheCreationInputTokens: 400,
+        cacheReadInputTokens: 300,
+        estimatedCostUsd: 0.00804,
+        retrievedChunkCount: null,
+        citationCount: null,
+        findingCount: null,
+        documentCount: null,
+        questionCount: null,
+        provider: "anthropic",
+        model: "claude-test",
+        errorClass: null,
+        errorCode: null
+      },
+      {
+        id: "timing_retries",
+        phaseType: "CHECKLIST_RUN",
+        phaseName: "provider_retry_count",
+        status: "COMPLETED",
+        startedAt: "2026-06-29T12:00:02.700Z",
+        completedAt: "2026-06-29T12:00:02.700Z",
+        failedAt: null,
+        durationMs: 0,
+        inputCount: 1,
+        outputCount: null,
+        cacheCreationInputTokens: null,
+        cacheReadInputTokens: null,
+        estimatedCostUsd: null,
+        retrievedChunkCount: null,
+        citationCount: null,
+        findingCount: null,
+        documentCount: null,
+        questionCount: null,
+        provider: "anthropic",
+        model: "claude-test",
+        errorClass: null,
+        errorCode: null
+      }
+    ],
+    ...overrides
+  };
+}
+
+function buildProjectDocumentListResponse(input: {
+  totalCount?: number;
+  documents: Array<{
+    id: string;
+    status: string;
+    totalChunks: number;
+    indexedChunks: number;
+  }>;
+}): { data: { documents: Array<{ id: string; status: string; processingState: { progress: { totalChunks: number; indexedChunks: number } } }>; totalCount: number } } {
+  return {
+    data: {
+      documents: input.documents.map((document) => ({
+        id: document.id,
+        status: document.status,
+        processingState: {
+          progress: {
+            totalChunks: document.totalChunks,
+            indexedChunks: document.indexedChunks
+          }
+        }
+      })),
+      totalCount: input.totalCount ?? input.documents.length
+    }
+  };
+}
+
+function setDocumentVisibility(visibilityState: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: visibilityState
+  });
+}
+
 beforeEach(() => {
   jest.useFakeTimers();
   jest.setSystemTime(new Date("2026-06-29T12:02:30.000Z"));
   fetchMock.mockReset();
-  fetchMock.mockResolvedValue(jsonResponse({
-    data: {
-      projectId: "project_123",
-      runs: []
+  fetchMock.mockImplementation((url: string) => {
+    if (url.includes("/timing")) {
+      return Promise.resolve(jsonResponse({
+        data: buildProjectTiming()
+      }));
     }
-  }));
+
+    return Promise.resolve(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: []
+      }
+    }));
+  });
   global.fetch = fetchMock;
+  setDocumentVisibility("visible");
 });
 
 afterEach(() => {
+  setDocumentVisibility("visible");
   jest.useRealTimers();
 });
 
@@ -95,6 +233,62 @@ test("disables project checklist runs when the project has no documents", () => 
   expect(screen.getByRole("button", { name: "Run checklist for project" })).toBeDisabled();
   expect(screen.getByText("Add at least one project file before running a project checklist.")).toBeVisible();
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("refreshes document readiness and unlocks project checklist runs after indexing completes", async () => {
+  fetchMock.mockImplementation((url: string) => {
+    if (url.includes("/documents")) {
+      return Promise.resolve(jsonResponse(buildProjectDocumentListResponse({
+        documents: [
+          {
+            id: "doc_123",
+            status: "EXTRACTED",
+            totalChunks: 2,
+            indexedChunks: 2
+          },
+          {
+            id: "doc_456",
+            status: "EXTRACTED",
+            totalChunks: 1,
+            indexedChunks: 1
+          }
+        ]
+      })));
+    }
+
+    return Promise.resolve(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: []
+      }
+    }));
+  });
+
+  render(<ProjectChecklistRunPanel
+    documentCount={2}
+    initialRuns={[]}
+    notReadyDocumentCount={1}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  const button = screen.getByRole("button", { name: "Run checklist for project" });
+  expect(button).toBeDisabled();
+  expect(screen.getByText("1 of 2 project documents is still extracting or indexing. Checklist unlocks when indexing completes.")).toBeVisible();
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
+
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "Run checklist for project" })).toBeEnabled();
+  });
+  expect(screen.queryByText("1 of 2 project documents is still extracting or indexing. Checklist unlocks when indexing completes.")).not.toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith("/api/projects/project_123/documents", {
+    cache: "no-store",
+    method: "GET",
+    signal: undefined
+  });
 });
 
 test("starts a project checklist run and shows running status", async () => {
@@ -142,6 +336,58 @@ test("starts a project checklist run and shows running status", async () => {
   expect(screen.getByRole("button", { name: "Checklist running" })).toBeDisabled();
 });
 
+test("clears a stale start error when run history shows the project run was created", async () => {
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse({
+      error: "Something went wrong. Please try again.",
+      code: "INTERNAL_ERROR"
+    }))
+    .mockResolvedValueOnce(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: [
+          buildProjectRun()
+        ]
+      }
+    }));
+
+  render(<ProjectChecklistRunPanel documentCount={2} initialRuns={[]} projectId="project_123" refreshOnMount={false} />);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Run checklist for project" }));
+  });
+
+  await waitFor(() => {
+    expect(screen.getAllByText("1/2 documents complete").length).toBeGreaterThan(0);
+  });
+  expect(screen.queryByText("Something went wrong. Please try again.")).not.toBeInTheDocument();
+});
+
+test("keeps a start error when run history does not show a created project run", async () => {
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse({
+      error: "Something went wrong. Please try again.",
+      code: "INTERNAL_ERROR"
+    }))
+    .mockResolvedValueOnce(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: []
+      }
+    }));
+
+  render(<ProjectChecklistRunPanel documentCount={2} initialRuns={[]} projectId="project_123" refreshOnMount={false} />);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Run checklist for project" }));
+  });
+
+  await waitFor(() => {
+    expect(screen.getByText("Something went wrong. Please try again.")).toBeVisible();
+  });
+  expect(screen.getByText("No project checklist run yet.")).toBeVisible();
+});
+
 test("accepts queued project checklist document snapshots from the start response", async () => {
   fetchMock.mockResolvedValueOnce(jsonResponse({
     data: {
@@ -176,8 +422,47 @@ test("accepts queued project checklist document snapshots from the start respons
   await waitFor(() => {
     expect(screen.getAllByText("Pending 1 document").length).toBeGreaterThan(0);
   });
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
   expect(screen.getByText("2 planned checks are queued across project documents.")).toBeVisible();
   expect(screen.queryByText("Could not start project checklist run.")).not.toBeInTheDocument();
+});
+
+test("shows per-document progress and model timing when timing data is available", async () => {
+  render(<ProjectChecklistRunPanel
+    documentCount={2}
+    initialRuns={[
+      buildProjectRun({
+        documents: [
+          buildProjectRunDocument({
+            status: "STARTING_CHECKLIST"
+          }),
+          buildProjectRunDocument({
+            id: "project_run_document_456",
+            documentId: "doc_456",
+            status: "COMPLETED"
+          })
+        ]
+      })
+    ]}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  expect(screen.getByText("Document 1")).toBeVisible();
+  expect(screen.getByText("Waiting on model capacity")).toBeVisible();
+  expect(screen.getByText("Document 2")).toBeVisible();
+  expect(screen.getByText("2/2 checks complete")).toBeVisible();
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
+  await waitFor(() => {
+    expect(screen.getByText("Model capacity: 700ms")).toBeVisible();
+  });
+  expect(screen.getByText("Model latency: 2.0s")).toBeVisible();
+  expect(screen.getByText("Retries: 1")).toBeVisible();
 });
 
 test("polls a running project checklist run until completion", async () => {
@@ -224,6 +509,58 @@ test("polls a running project checklist run until completion", async () => {
   });
   await waitFor(() => {
     expect(screen.getAllByText("Completed 2/2 documents").length).toBeGreaterThan(0);
+  });
+  expect(screen.getByRole("button", { name: "Run checklist again" })).toBeEnabled();
+});
+
+test("backs off project checklist polling while run progress is unchanged", async () => {
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: [
+          buildProjectRun()
+        ]
+      }
+    }))
+    .mockResolvedValueOnce(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: [
+          buildProjectRun({
+            status: "COMPLETED"
+          })
+        ]
+      }
+    }));
+
+  render(<ProjectChecklistRunPanel
+    documentCount={2}
+    initialRuns={[buildProjectRun()]}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  await act(async () => {
+    jest.advanceTimersByTime(2500);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  await act(async () => {
+    jest.advanceTimersByTime(4999);
+  });
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    jest.advanceTimersByTime(1);
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
   expect(screen.getByRole("button", { name: "Run checklist again" })).toBeEnabled();
 });

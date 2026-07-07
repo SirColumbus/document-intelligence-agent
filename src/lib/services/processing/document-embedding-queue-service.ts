@@ -17,7 +17,8 @@ export async function enqueueDocumentEmbeddingIndexing(
     data: {
       documentId: input.documentId,
       userId: input.userId,
-      processingRunId: input.processingRunId
+      processingRunId: input.processingRunId,
+      ...(input.indexingSliceSize !== undefined ? { indexingSliceSize: input.indexingSliceSize } : {})
     }
   } satisfies ContinueDocumentEmbeddingIndexingEvent);
 

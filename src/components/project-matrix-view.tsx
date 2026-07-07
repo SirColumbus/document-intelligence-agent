@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Clock3, FileText, ShieldCheck, ShieldQuestion, TriangleAlert, X } from "lucide-react";
 import { isApiErrorResponse, isApiSuccessResponse } from "@/lib/client/api";
+import { getCachedProjectMatrixData, loadProjectMatrixData, rememberProjectMatrixData } from "@/lib/client/project-matrix-cache";
 import type {
   ProjectMatrixCellDetails,
   ProjectMatrixCellEvidenceResponse,
@@ -90,6 +91,14 @@ type ProjectMatrixViewProps = {
 type ProjectMatrixDeferredViewProps = {
   projectId: string;
   projectName: string;
+};
+type ProjectMatrixDeferredState = {
+  matrixData: ProjectMatrixData;
+  projectId: string;
+};
+type ProjectMatrixDeferredErrorState = {
+  message: string;
+  projectId: string;
 };
 
 type ProjectMatrixCellReviewApiResponse = {
@@ -712,32 +721,33 @@ function ProjectMatrixDeferredFallback({ projectName }: { projectName: string })
 }
 
 export function ProjectMatrixDeferredView({ projectId, projectName }: ProjectMatrixDeferredViewProps): JSX.Element {
-  const [matrixData, setMatrixData] = useState<ProjectMatrixData | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [matrixState, setMatrixState] = useState<ProjectMatrixDeferredState | null>(() => {
+    const cachedMatrixData = getCachedProjectMatrixData(projectId);
+    return cachedMatrixData ? { projectId, matrixData: cachedMatrixData } : null;
+  });
+  const [errorState, setErrorState] = useState<ProjectMatrixDeferredErrorState | null>(null);
+  const matrixData = matrixState?.projectId === projectId ? matrixState.matrixData : null;
+  const error = errorState?.projectId === projectId ? errorState.message : null;
 
   useEffect(() => {
     let cancelled = false;
 
     async function loadMatrix(): Promise<void> {
       try {
-        const payload = await fetch(`/api/projects/${encodeURIComponent(projectId)}/matrix`, {
-          cache: "no-store",
-          method: "GET"
-        }).then(readJson);
+        const loadedMatrixData = await loadProjectMatrixData(projectId);
 
         if (cancelled) {
           return;
         }
 
-        if (!isApiSuccessResponse(payload, isProjectMatrixResponse)) {
-          throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project matrix.");
-        }
-
-        setMatrixData(payload.data.matrix);
-        setError(null);
+        setMatrixState({ projectId, matrixData: loadedMatrixData });
+        setErrorState(null);
       } catch (loadError) {
         if (!cancelled) {
-          setError(loadError instanceof Error ? loadError.message : "Could not load project matrix.");
+          setErrorState({
+            projectId,
+            message: loadError instanceof Error ? loadError.message : "Could not load project matrix."
+          });
         }
       }
     }
@@ -842,6 +852,7 @@ export function ProjectMatrixView({
         throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project matrix.");
       }
 
+      rememberProjectMatrixData(projectId, payload.data.matrix);
       setMatrixData(payload.data.matrix);
       setRows(toProjectMatrixRows(payload.data.matrix));
       setMatrixError(null);
@@ -865,10 +876,11 @@ export function ProjectMatrixView({
   }, [traceByCellId]);
 
   useEffect(() => {
+    rememberProjectMatrixData(projectId, initialMatrixData);
     setMatrixData(initialMatrixData);
     setRows(toProjectMatrixRows(initialMatrixData));
     setMatrixError(null);
-  }, [initialMatrixData]);
+  }, [initialMatrixData, projectId]);
 
   useEffect(() => {
     mountedRef.current = true;
