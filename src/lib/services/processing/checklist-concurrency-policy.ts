@@ -2,7 +2,7 @@ import type { ProjectChecklistRunDocumentStatus } from "@prisma/client";
 
 export const PROJECT_DOCUMENT_CONCURRENCY = 3;
 export const PER_USER_ACTIVE_CHECKLIST_DOCUMENTS = 3;
-export const GLOBAL_ANTHROPIC_CHECKLIST_WORKERS = 6;
+export const GLOBAL_ANTHROPIC_CHECKLIST_WORKERS = 5;
 export const ANTHROPIC_MODEL_CONCURRENCY_LIMIT = 2;
 
 export const ANTHROPIC_CHECKLIST_WORKER_CONCURRENCY_KEY = "'anthropic:checklist-workers'";
