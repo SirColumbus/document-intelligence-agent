@@ -24,6 +24,7 @@ export default async function WorkspaceLayout({ children }: Readonly<{ children:
   }
 
   const user = await getCurrentUser();
+
   if (!user) {
     redirect("/auth?mode=login");
   }

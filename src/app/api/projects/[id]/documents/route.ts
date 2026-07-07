@@ -3,6 +3,7 @@ import { badRequest, toApiError } from "@/lib/api-error";
 import { requireCurrentUser } from "@/lib/auth/supabase-server";
 import { requireDatabaseUrl } from "@/lib/env";
 import { logServerError } from "@/lib/server/logger";
+import { listProjectDocumentSummariesForUser, type ProjectDocumentSummaryList } from "@/lib/services/document-service";
 import { addOwnedDocumentToProject, removeOwnedDocumentFromProject } from "@/lib/services/project-service";
 import { parseProjectDocumentMembershipPayload, type ProjectDocumentMembershipPayload } from "@/lib/validation/project";
 import { revalidateWorkspaceViews } from "@/lib/workspace-cache";
@@ -26,6 +27,31 @@ async function parseProjectDocumentMembershipRequest(request: Request): Promise<
   }
 
   return parseProjectDocumentMembershipPayload(payload);
+}
+
+export async function GET(
+  _request: Request,
+  context: RouteContext
+): Promise<NextResponse<ApiSuccessResponse<ProjectDocumentSummaryList> | ReturnType<typeof toApiError>["body"]>> {
+  const { id } = await context.params;
+
+  try {
+    requireDatabaseUrl();
+
+    const user = await requireCurrentUser();
+    const documentList = await listProjectDocumentSummariesForUser(user.id, id, {
+      includeTotalCount: true,
+      take: 100
+    });
+
+    return NextResponse.json({
+      data: documentList
+    });
+  } catch (error) {
+    logServerError("Project document list failed.", error, { projectId: id });
+    const apiError = toApiError(error);
+    return NextResponse.json(apiError.body, { status: apiError.status });
+  }
 }
 
 export async function POST(

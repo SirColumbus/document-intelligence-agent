@@ -1,5 +1,6 @@
 "use client";
 
+import { useCallback, useEffect, useState } from "react";
 import { ChevronDown, Search } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
@@ -12,13 +13,19 @@ type LibraryFilterBarProps = {
   status: LibraryStatusFilter;
 };
 
+const SEARCH_DEBOUNCE_MS = 300;
+
 export function LibraryFilterBar({ query, created, status }: LibraryFilterBarProps): JSX.Element {
   const pathname = usePathname();
   const router = useRouter();
+  const [searchValue, setSearchValue] = useState(query);
 
-  function updateFilters(nextValues: Partial<Record<"q" | "created" | "status", string>>): void {
+  const updateFilters = useCallback((
+    nextValues: Partial<Record<"q" | "created" | "status", string>>,
+    options: { replace?: boolean } = {}
+  ): void => {
     const params = new URLSearchParams();
-    const nextQuery = nextValues.q ?? query;
+    const nextQuery = nextValues.q ?? searchValue;
     const nextCreated = nextValues.created ?? created;
     const nextStatus = nextValues.status ?? status;
 
@@ -35,8 +42,26 @@ export function LibraryFilterBar({ query, created, status }: LibraryFilterBarPro
     }
 
     const search = params.toString();
-    router.push(search.length > 0 ? `${pathname}?${search}` : pathname);
-  }
+    const href = search.length > 0 ? `${pathname}?${search}` : pathname;
+    if (options.replace) {
+      router.replace(href);
+      return;
+    }
+
+    router.push(href);
+  }, [created, pathname, router, searchValue, status]);
+
+  useEffect(() => {
+    if (searchValue.trim() === query.trim() || searchValue.trim().length === 0) {
+      return;
+    }
+
+    const searchTimer = window.setTimeout(() => {
+      updateFilters({ q: searchValue }, { replace: true });
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(searchTimer);
+  }, [query, searchValue, updateFilters]);
 
   return (
     <form
@@ -45,7 +70,7 @@ export function LibraryFilterBar({ query, created, status }: LibraryFilterBarPro
         event.preventDefault();
         const data = new FormData(event.currentTarget);
         updateFilters({
-          q: String(data.get("q") ?? ""),
+          q: searchValue,
           created: String(data.get("created") ?? "all"),
           status: String(data.get("status") ?? "all")
         });
@@ -57,7 +82,15 @@ export function LibraryFilterBar({ query, created, status }: LibraryFilterBarPro
         <input
           name="q"
           type="search"
-          defaultValue={query}
+          value={searchValue}
+          onChange={(event) => {
+            const nextQuery = event.currentTarget.value;
+            setSearchValue(nextQuery);
+
+            if (query.trim().length > 0 && nextQuery.trim().length === 0) {
+              updateFilters({ q: "" }, { replace: true });
+            }
+          }}
           placeholder="Search by name or exact ID"
           className="h-8 w-full rounded-lg border border-[#e7e7e7] bg-white pl-9 pr-3 text-sm text-[#1f1f1f] outline-none transition placeholder:text-[#8a8a8a] focus:border-[#c9c9c9] focus:ring-2 focus:ring-[#ececec]"
         />

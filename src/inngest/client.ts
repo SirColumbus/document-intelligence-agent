@@ -27,6 +27,7 @@ export type ContinueDocumentEmbeddingIndexingEvent = {
     documentId: string;
     userId: string;
     processingRunId: string;
+    indexingSliceSize?: number;
   };
 };
 

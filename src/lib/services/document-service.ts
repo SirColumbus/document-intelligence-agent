@@ -1,7 +1,9 @@
+import { Buffer } from "buffer";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
 import type {
   Document,
+  DocumentType,
   DocumentProcessingStageStatus,
   DocumentProcessingStageType,
   DocumentStatus,
@@ -20,6 +22,10 @@ import {
 } from "@/lib/timing";
 import type {
   AgentChatMessage,
+  ChecklistFindingCitationsResponse,
+  ChecklistFindingListItem,
+  ChecklistFindingListResponse,
+  ChecklistRunSummary,
   ChecklistRunDetails,
   DocumentDetails,
   DocumentIndexingProgress,
@@ -27,6 +33,9 @@ import type {
   DocumentProcessingStageMetrics,
   DocumentProcessingState,
   DocumentSummary,
+  DocumentWorkspaceStatus,
+  LatestChecklistRunSummaryResponse,
+  LatestChecklistRunWorkspaceResponse,
   ProjectReference
 } from "@/types/api";
 import type { ExtractionJsonObject } from "@/types/extraction";
@@ -48,6 +57,8 @@ export const STALE_PROCESSING_RUN_MS = 20 * 60 * 1000;
 export const DOCUMENT_PROCESSING_RECOVERY_DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_DOCUMENT_LIST_TAKE = 50;
 const MAX_DOCUMENT_LIST_TAKE = 100;
+const DEFAULT_CHECKLIST_FINDING_LIST_TAKE = 50;
+const MAX_CHECKLIST_FINDING_LIST_TAKE = 100;
 export const DOCUMENT_TEXT_SAVE_TRANSACTION_OPTIONS = {
   maxWait: 10_000,
   timeout: 60_000
@@ -90,7 +101,8 @@ const DOCUMENT_PROJECT_MEMBERSHIPS_SELECT = {
     project: {
       select: {
         id: true,
-        name: true
+        name: true,
+        isImplicit: true
       }
     }
   },
@@ -105,24 +117,52 @@ const RECOVERABLE_METADATA_STAGE_STATUSES: DocumentProcessingStageStatus[] = ["P
 const METADATA_EXTRACTION_READY_STAGE_STATUSES: DocumentProcessingStageStatus[] = ["RUNNING", "COMPLETED"];
 const STALE_PROCESSING_RECOVERY_SCAN_MULTIPLIER = 4;
 
-const DOCUMENT_SUMMARY_SELECT = {
+const DOCUMENT_SUMMARY_BASE_SELECT = {
   id: true,
   fileName: true,
   displayName: true,
   description: true,
-  projectMemberships: DOCUMENT_PROJECT_MEMBERSHIPS_SELECT,
   documentType: true,
   status: true,
   createdAt: true,
   updatedAt: true,
   failureReason: true,
   processingRunId: true,
-  processingStages: DOCUMENT_PROCESSING_STAGES_SELECT,
   _count: {
     select: {
       artifacts: true
     }
   }
+} as const satisfies Prisma.DocumentSelect;
+
+type DocumentSummaryBaseRecord = Prisma.DocumentGetPayload<{
+  select: typeof DOCUMENT_SUMMARY_BASE_SELECT;
+}>;
+
+const DOCUMENT_SUMMARY_PROJECT_MEMBERSHIP_BATCH_SELECT = {
+  documentId: true,
+  project: {
+    select: {
+      id: true,
+      name: true,
+      isImplicit: true
+    }
+  }
+} as const satisfies Prisma.ProjectDocumentSelect;
+
+const DOCUMENT_SUMMARY_PROCESSING_STAGE_BATCH_SELECT = {
+  documentId: true,
+  ...DOCUMENT_PROCESSING_STAGE_SELECT
+} as const satisfies Prisma.DocumentProcessingStageSelect;
+
+type DocumentSummaryProcessingStageBatchRecord = Prisma.DocumentProcessingStageGetPayload<{
+  select: typeof DOCUMENT_SUMMARY_PROCESSING_STAGE_BATCH_SELECT;
+}>;
+
+const DOCUMENT_SUMMARY_SELECT = {
+  ...DOCUMENT_SUMMARY_BASE_SELECT,
+  projectMemberships: DOCUMENT_PROJECT_MEMBERSHIPS_SELECT,
+  processingStages: DOCUMENT_PROCESSING_STAGES_SELECT
 } as const satisfies Prisma.DocumentSelect;
 
 type DocumentSummaryRecord = Prisma.DocumentGetPayload<{
@@ -136,7 +176,16 @@ const PROJECT_DOCUMENT_LIST_SELECT = {
       fileName: true,
       displayName: true,
       status: true,
-      updatedAt: true
+      updatedAt: true,
+      failureReason: true,
+      pageCount: true,
+      processingRunId: true,
+      processingStages: DOCUMENT_PROCESSING_STAGES_SELECT,
+      _count: {
+        select: {
+          chunks: true
+        }
+      }
     }
   }
 } as const satisfies Prisma.ProjectDocumentSelect;
@@ -308,11 +357,112 @@ type DocumentChecklistRunRecord = Prisma.ChecklistRunGetPayload<{
   select: typeof DOCUMENT_CHECKLIST_RUN_SELECT;
 }>;
 
+const DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT = {
+  id: true,
+  documentId: true,
+  userId: true,
+  status: true,
+  failureReason: true,
+  totalQuestions: true,
+  completedQuestions: true,
+  verifiedFindingCount: true,
+  missingEvidenceCount: true,
+  citationSupportRate: true,
+  averageConfidence: true,
+  startedAt: true,
+  completedAt: true,
+  failedAt: true,
+  createdAt: true,
+  updatedAt: true,
+  template: {
+    select: {
+      id: true,
+      key: true,
+      name: true,
+      version: true
+    }
+  },
+  _count: {
+    select: {
+      findings: true
+    }
+  }
+} as const satisfies Prisma.ChecklistRunSelect;
+
+type DocumentChecklistRunSummaryRecord = Prisma.ChecklistRunGetPayload<{
+  select: typeof DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT;
+}>;
+
+const DOCUMENT_CHECKLIST_FINDING_LIST_SELECT = {
+  id: true,
+  status: true,
+  executionStatus: true,
+  riskLevel: true,
+  answer: true,
+  rationale: true,
+  confidence: true,
+  citationQuoteVerified: true,
+  evidenceMissing: true,
+  qualityIssues: true,
+  reviewerStatus: true,
+  reviewerNote: true,
+  reviewedBy: true,
+  reviewedAt: true,
+  createdAt: true,
+  updatedAt: true,
+  question: {
+    select: {
+      id: true,
+      key: true,
+      label: true,
+      prompt: true,
+      position: true
+    }
+  },
+  citations: {
+    orderBy: {
+      citationIndex: "asc"
+    },
+    take: 1,
+    select: {
+      pageNumber: true,
+      section: true,
+      chunkPosition: true
+    }
+  },
+  _count: {
+    select: {
+      citations: true
+    }
+  }
+} as const satisfies Prisma.ChecklistFindingSelect;
+
+type DocumentChecklistFindingListRecord = Prisma.ChecklistFindingGetPayload<{
+  select: typeof DOCUMENT_CHECKLIST_FINDING_LIST_SELECT;
+}>;
+
+const DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT = {
+  id: true,
+  chunkId: true,
+  citationIndex: true,
+  quotedText: true,
+  pageNumber: true,
+  section: true,
+  chunkPosition: true,
+  relevanceScore: true,
+  verified: true
+} as const satisfies Prisma.ChecklistFindingCitationSelect;
+
+type DocumentChecklistFindingCitationRecord = Prisma.ChecklistFindingCitationGetPayload<{
+  select: typeof DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT;
+}>;
+
 const DOCUMENT_WORKSPACE_SHELL_SELECT = {
   id: true,
   fileName: true,
   displayName: true,
   description: true,
+  projectMemberships: DOCUMENT_PROJECT_MEMBERSHIPS_SELECT,
   mimeType: true,
   sizeBytes: true,
   documentType: true,
@@ -396,6 +546,7 @@ export type ProcessingClaim = {
   document: Document;
   processingRunId: string;
   previousStatus: DocumentStatus;
+  previousFailureReason: string | null;
   queueStartedAt: Date | null;
   workerClaimedAt: Date;
 };
@@ -456,6 +607,8 @@ export type DocumentListFilters = {
   createdFrom?: Date | null;
   projectId?: string | null;
   status?: DocumentStatus | null;
+  after?: string | null;
+  before?: string | null;
   skip?: number;
   take?: number;
   includeTotalCount?: boolean;
@@ -466,6 +619,35 @@ export type DocumentSummaryList = {
   totalCount: number;
   hasNextPage: boolean;
   totalCountExact: boolean;
+  hasPreviousPage?: boolean;
+  nextCursor?: string | null;
+  previousCursor?: string | null;
+};
+
+type DocumentTableSummaryRow = {
+  id: string;
+  fileName: string;
+  displayName: string;
+  description: string | null;
+  documentType: DocumentType;
+  status: DocumentStatus;
+  createdAt: Date;
+  updatedAt: Date;
+  failureReason: string | null;
+  processingRunId: string | null;
+  projectId: string | null;
+  projectName: string | null;
+  projectIsImplicit: boolean | null;
+};
+
+type DocumentListCursor = {
+  createdAt: Date;
+  id: string;
+};
+
+type DocumentListCursorFilter = {
+  direction: "after" | "before";
+  cursor: DocumentListCursor;
 };
 
 export type ProjectDocumentListItem = {
@@ -473,6 +655,7 @@ export type ProjectDocumentListItem = {
   fileName: string;
   displayName: string;
   status: DocumentStatus;
+  processingState: DocumentProcessingState;
   updatedAt: string;
 };
 
@@ -767,12 +950,22 @@ function getDocumentProjectReference(document: DocumentProjectMembershipSource):
   return document.projectMemberships[0]?.project ?? null;
 }
 
-function toProjectDocumentListItem(membership: ProjectDocumentListRecord): ProjectDocumentListItem {
+function toProjectDocumentListItem(
+  membership: ProjectDocumentListRecord,
+  indexedChunkCountsByDocumentId: ReadonlyMap<string, number>
+): ProjectDocumentListItem {
+  const indexedChunkCount = indexedChunkCountsByDocumentId.get(membership.document.id) ?? 0;
+  const processingState = buildDocumentProcessingState(membership.document, {
+    totalChunks: membership.document._count.chunks,
+    indexedChunks: Math.min(Math.max(indexedChunkCount, 0), membership.document._count.chunks)
+  });
+
   return {
     id: membership.document.id,
     fileName: membership.document.fileName,
     displayName: membership.document.displayName,
     status: membership.document.status,
+    processingState,
     updatedAt: membership.document.updatedAt.toISOString()
   };
 }
@@ -854,6 +1047,14 @@ function normalizeListTake(take: number | undefined): number {
   }
 
   return Math.min(Math.max(Math.trunc(take), 1), MAX_DOCUMENT_LIST_TAKE);
+}
+
+function normalizeChecklistFindingListTake(take: number | undefined): number {
+  if (typeof take !== "number" || !Number.isFinite(take)) {
+    return DEFAULT_CHECKLIST_FINDING_LIST_TAKE;
+  }
+
+  return Math.min(Math.max(Math.trunc(take), 1), MAX_CHECKLIST_FINDING_LIST_TAKE);
 }
 
 function normalizeListSkip(skip: number | undefined): number {
@@ -1681,7 +1882,8 @@ async function getDocumentIndexingProgress(
   prisma: PrismaClient,
   document: DocumentProcessingStateSource,
   documentId: string,
-  totalChunks: number
+  totalChunks: number,
+  options: { allowIndexedChunkCountFallback?: boolean } = {}
 ): Promise<DocumentIndexingProgress> {
   const persistedProgress = getPersistedIndexingProgress(document, totalChunks);
   if (persistedProgress) {
@@ -1692,6 +1894,13 @@ async function getDocumentIndexingProgress(
     return {
       totalChunks: 0,
       indexedChunks: 0
+    };
+  }
+
+  if (options.allowIndexedChunkCountFallback === false) {
+    return {
+      totalChunks,
+      indexedChunks: document.status === "EXTRACTED" ? totalChunks : 0
     };
   }
 
@@ -1712,6 +1921,72 @@ async function getDocumentIndexingProgress(
 
 function getStaleProcessingRunCutoff(now = new Date()): Date {
   return new Date(now.getTime() - STALE_PROCESSING_RUN_MS);
+}
+
+function isDocumentListCursorPayload(value: unknown): value is { v: 1; createdAt: string; id: string } {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  const payload = value as Record<string, unknown>;
+  return payload.v === 1 && typeof payload.createdAt === "string" && typeof payload.id === "string" && payload.id.length > 0;
+}
+
+function encodeDocumentListCursor(row: Pick<DocumentTableSummaryRow, "createdAt" | "id">): string {
+  return Buffer.from(
+    JSON.stringify({
+      v: 1,
+      createdAt: row.createdAt.toISOString(),
+      id: row.id
+    }),
+    "utf8"
+  ).toString("base64url");
+}
+
+function decodeDocumentListCursor(value: string | null | undefined): DocumentListCursor | null {
+  const cursor = value?.trim();
+  if (!cursor) {
+    return null;
+  }
+
+  try {
+    const payload: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!isDocumentListCursorPayload(payload)) {
+      return null;
+    }
+
+    const createdAt = new Date(payload.createdAt);
+    if (Number.isNaN(createdAt.getTime())) {
+      return null;
+    }
+
+    return {
+      createdAt,
+      id: payload.id
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getDocumentListCursorFilter(filters: DocumentListFilters): DocumentListCursorFilter | null {
+  const before = decodeDocumentListCursor(filters.before);
+  if (before) {
+    return {
+      direction: "before",
+      cursor: before
+    };
+  }
+
+  const after = decodeDocumentListCursor(filters.after);
+  if (after) {
+    return {
+      direction: "after",
+      cursor: after
+    };
+  }
+
+  return null;
 }
 
 function buildDocumentListWhere(userId: string, filters: DocumentListFilters): Prisma.DocumentWhereInput {
@@ -1762,6 +2037,129 @@ function buildDocumentListWhere(userId: string, filters: DocumentListFilters): P
   return where;
 }
 
+function documentTableSearchVectorSql(): Prisma.Sql {
+  return Prisma.sql`
+    setweight(to_tsvector('simple', coalesce(d."displayName", '')), 'A') ||
+    setweight(to_tsvector('simple', coalesce(d."fileName", '')), 'B') ||
+    setweight(to_tsvector('simple', coalesce(d.description, '')), 'C')
+  `;
+}
+
+function buildDocumentTableSearchTsQuery(query: string): string | null {
+  const terms = query
+    .toLowerCase()
+    .match(/[a-z0-9]+/g)
+    ?.slice(0, 8);
+
+  if (!terms || terms.length === 0) {
+    return null;
+  }
+
+  return terms.map((term) => `${term}:*`).join(" & ");
+}
+
+function buildDocumentTableSummaryWhereSql(
+  userId: string,
+  filters: DocumentListFilters,
+  cursorFilter: DocumentListCursorFilter | null
+): Prisma.Sql {
+  const query = filters.query?.trim();
+  const clauses: Prisma.Sql[] = [
+    Prisma.sql`d."userId" = ${userId}`,
+    Prisma.sql`d."archivedAt" IS NULL`
+  ];
+
+  if (query) {
+    const searchTsQuery = buildDocumentTableSearchTsQuery(query);
+    clauses.push(
+      searchTsQuery
+        ? Prisma.sql`(
+            d.id = ${query}
+            OR (${documentTableSearchVectorSql()}) @@ to_tsquery('simple', ${searchTsQuery})
+          )`
+        : Prisma.sql`d.id = ${query}`
+    );
+  }
+
+  if (cursorFilter?.direction === "after") {
+    clauses.push(Prisma.sql`(d."createdAt", d.id) < (${cursorFilter.cursor.createdAt}, ${cursorFilter.cursor.id})`);
+  }
+
+  if (cursorFilter?.direction === "before") {
+    clauses.push(Prisma.sql`(d."createdAt", d.id) > (${cursorFilter.cursor.createdAt}, ${cursorFilter.cursor.id})`);
+  }
+
+  if (filters.createdFrom) {
+    clauses.push(Prisma.sql`d."createdAt" >= ${filters.createdFrom}`);
+  }
+
+  if (filters.projectId) {
+    clauses.push(Prisma.sql`EXISTS (
+      SELECT 1
+      FROM "ProjectDocument" filter_pd
+      JOIN "Project" filter_project ON filter_project.id = filter_pd."projectId"
+      WHERE filter_pd."documentId" = d.id
+        AND filter_pd."userId" = ${userId}
+        AND filter_pd."projectId" = ${filters.projectId}
+        AND filter_project."userId" = ${userId}
+        AND filter_project."archivedAt" IS NULL
+    )`);
+  }
+
+  if (filters.status) {
+    clauses.push(Prisma.sql`d.status = CAST(${filters.status} AS "DocumentStatus")`);
+  }
+
+  return Prisma.sql`WHERE ${Prisma.join(clauses, " AND ")}`;
+}
+
+function groupDocumentProcessingStagesByDocumentId(
+  stages: DocumentSummaryProcessingStageBatchRecord[]
+): Map<string, DocumentSummaryRecord["processingStages"]> {
+  const stagesByDocumentId = new Map<string, DocumentSummaryRecord["processingStages"]>();
+  const stageLimit = PROCESSING_STAGE_ORDER.length * 2;
+
+  for (const { documentId, ...stage } of stages) {
+    const existingStages = stagesByDocumentId.get(documentId) ?? [];
+    if (existingStages.length >= stageLimit) {
+      continue;
+    }
+
+    if (existingStages.length === 0) {
+      stagesByDocumentId.set(documentId, existingStages);
+    }
+
+    existingStages.push(stage);
+  }
+
+  return stagesByDocumentId;
+}
+
+async function getDocumentSummaryProcessingStages(
+  documentIds: string[]
+): Promise<Map<string, DocumentSummaryRecord["processingStages"]>> {
+  if (documentIds.length === 0) {
+    return new Map();
+  }
+
+  const prisma = getPrisma();
+  const stages = await prisma.documentProcessingStage.findMany({
+    where: {
+      documentId: {
+        in: documentIds
+      }
+    },
+    select: DOCUMENT_SUMMARY_PROCESSING_STAGE_BATCH_SELECT,
+    orderBy: [
+      { documentId: "asc" },
+      { updatedAt: "desc" },
+      { createdAt: "desc" }
+    ]
+  });
+
+  return groupDocumentProcessingStagesByDocumentId(stages);
+}
+
 function countByStatus(counts: readonly DocumentStatusCount[], status: DocumentStatus): number {
   const count = counts.find((item) => item.status === status)?._count;
   if (!count || count === true) {
@@ -1769,6 +2167,165 @@ function countByStatus(counts: readonly DocumentStatusCount[], status: DocumentS
   }
 
   return count._all ?? 0;
+}
+
+async function attachDocumentSummaryRelations(
+  documents: DocumentSummaryBaseRecord[],
+  userId: string
+): Promise<DocumentSummaryRecord[]> {
+  if (documents.length === 0) {
+    return [];
+  }
+
+  const prisma = getPrisma();
+  const documentIds = documents.map((document) => document.id);
+  const processingStageDocumentIds = documents
+    .filter((document) => document.status !== "EXTRACTED" || document.processingRunId !== null)
+    .map((document) => document.id);
+  const [memberships, stages] = await Promise.all([
+    prisma.projectDocument.findMany({
+      where: {
+        userId,
+        documentId: {
+          in: documentIds
+        },
+        project: {
+          userId,
+          archivedAt: null
+        }
+      },
+      select: DOCUMENT_SUMMARY_PROJECT_MEMBERSHIP_BATCH_SELECT,
+      orderBy: [
+        { documentId: "asc" },
+        { createdAt: "desc" }
+      ]
+    }),
+    processingStageDocumentIds.length > 0
+      ? prisma.documentProcessingStage.findMany({
+          where: {
+            documentId: {
+              in: processingStageDocumentIds
+            }
+          },
+          select: DOCUMENT_SUMMARY_PROCESSING_STAGE_BATCH_SELECT,
+          orderBy: [
+            { documentId: "asc" },
+            { updatedAt: "desc" },
+            { createdAt: "desc" }
+          ]
+        })
+      : Promise.resolve([] satisfies DocumentSummaryProcessingStageBatchRecord[])
+  ]);
+  const projectMembershipsByDocumentId = new Map<string, DocumentSummaryRecord["projectMemberships"]>();
+  const processingStagesByDocumentId = groupDocumentProcessingStagesByDocumentId(stages);
+
+  for (const membership of memberships) {
+    if (projectMembershipsByDocumentId.has(membership.documentId)) {
+      continue;
+    }
+
+    projectMembershipsByDocumentId.set(membership.documentId, [{ project: membership.project }]);
+  }
+
+  return documents.map((document) => ({
+    ...document,
+    projectMemberships: projectMembershipsByDocumentId.get(document.id) ?? [],
+    processingStages: processingStagesByDocumentId.get(document.id) ?? []
+  }));
+}
+
+export async function listDocumentTableSummariesForUser(
+  userId: string,
+  filters: DocumentListFilters = {}
+): Promise<DocumentSummaryList> {
+  const prisma = getPrisma();
+  const take = normalizeListTake(filters.take);
+  const cursorFilter = getDocumentListCursorFilter(filters);
+  const whereSql = buildDocumentTableSummaryWhereSql(userId, filters, cursorFilter);
+  const orderDirectionSql = cursorFilter?.direction === "before" ? Prisma.sql`ASC` : Prisma.sql`DESC`;
+  const rows = await prisma.$queryRaw<DocumentTableSummaryRow[]>`
+    SELECT
+      d.id,
+      d."fileName",
+      d."displayName",
+      d.description,
+      d."documentType",
+      d.status,
+      d."createdAt",
+      d."updatedAt",
+      d."failureReason",
+      d."processingRunId",
+      latest_project.id AS "projectId",
+      latest_project.name AS "projectName",
+      latest_project."isImplicit" AS "projectIsImplicit"
+    FROM "Document" d
+    LEFT JOIN LATERAL (
+      SELECT p.id, p.name, p."isImplicit"
+      FROM "ProjectDocument" pd
+      JOIN "Project" p ON p.id = pd."projectId"
+      WHERE pd."documentId" = d.id
+        AND pd."userId" = ${userId}
+        AND p."userId" = ${userId}
+        AND p."archivedAt" IS NULL
+      ORDER BY pd."createdAt" DESC
+      LIMIT 1
+    ) latest_project ON TRUE
+    ${whereSql}
+    ORDER BY d."createdAt" ${orderDirectionSql}, d.id ${orderDirectionSql}
+    LIMIT ${take + 1}
+  `;
+  const hasExtraRow = rows.length > take;
+  const visibleRows =
+    cursorFilter?.direction === "before" ? rows.slice(0, take).reverse() : rows.slice(0, take);
+  const firstVisibleRow = visibleRows[0] ?? null;
+  const lastVisibleRow = visibleRows[visibleRows.length - 1] ?? null;
+  const hasPreviousPage =
+    cursorFilter?.direction === "before" ? hasExtraRow : cursorFilter?.direction === "after" && visibleRows.length > 0;
+  const hasNextPage = cursorFilter?.direction === "before" ? visibleRows.length > 0 : hasExtraRow;
+  const processingStageDocumentIds = visibleRows
+    .filter((document) => document.status !== "EXTRACTED" || document.processingRunId !== null)
+    .map((document) => document.id);
+  const processingStagesByDocumentId = await getDocumentSummaryProcessingStages(processingStageDocumentIds);
+  const documents = visibleRows.map((row) =>
+    toDocumentSummary({
+      id: row.id,
+      fileName: row.fileName,
+      displayName: row.displayName,
+      description: row.description,
+      documentType: row.documentType,
+      status: row.status,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      failureReason: row.failureReason,
+      processingRunId: row.processingRunId,
+      _count: {
+        artifacts: 0
+      },
+      projectMemberships:
+        row.projectId && row.projectName
+          ? [
+              {
+                project: {
+                  id: row.projectId,
+                  name: row.projectName,
+                  isImplicit: row.projectIsImplicit ?? false
+                }
+              }
+            ]
+          : [],
+      processingStages: processingStagesByDocumentId.get(row.id) ?? []
+    })
+  );
+
+  return {
+    documents,
+    totalCount: documents.length + (hasNextPage ? 1 : 0),
+    hasPreviousPage,
+    hasNextPage,
+    totalCountExact: !hasPreviousPage && !hasNextPage,
+    previousCursor: hasPreviousPage && firstVisibleRow ? encodeDocumentListCursor(firstVisibleRow) : null,
+    nextCursor: hasNextPage && lastVisibleRow ? encodeDocumentListCursor(lastVisibleRow) : null
+  };
 }
 
 export async function listDocumentSummariesForUser(userId: string, filters: DocumentListFilters = {}): Promise<DocumentSummaryList> {
@@ -1781,13 +2338,15 @@ export async function listDocumentSummariesForUser(userId: string, filters: Docu
   if (!includeTotalCount) {
     const records = await prisma.document.findMany({
       where,
-      select: DOCUMENT_SUMMARY_SELECT,
+      select: DOCUMENT_SUMMARY_BASE_SELECT,
       orderBy: { createdAt: "desc" },
       skip,
       take: take + 1
     });
     const hasNextPage = records.length > take;
-    const documents = records.slice(0, take).map(toDocumentSummary);
+    const visibleRecords = records.slice(0, take);
+    const summaryRecords = await attachDocumentSummaryRelations(visibleRecords, userId);
+    const documents = summaryRecords.map(toDocumentSummary);
 
     return {
       documents,
@@ -1800,18 +2359,21 @@ export async function listDocumentSummariesForUser(userId: string, filters: Docu
   const [documents, totalCount] = await prisma.$transaction([
     prisma.document.findMany({
       where,
-      select: DOCUMENT_SUMMARY_SELECT,
+      select: DOCUMENT_SUMMARY_BASE_SELECT,
       orderBy: { createdAt: "desc" },
       skip,
       take
     }),
     prisma.document.count({ where })
   ]);
+  const summaryRecords = await attachDocumentSummaryRelations(documents, userId);
+  const summaries = summaryRecords.map(toDocumentSummary);
+  const hasNextPage = skip + documents.length < totalCount;
 
   return {
-    documents: documents.map(toDocumentSummary),
+    documents: summaries,
     totalCount,
-    hasNextPage: skip + documents.length < totalCount,
+    hasNextPage,
     totalCountExact: true
   };
 }
@@ -1839,7 +2401,11 @@ export async function listProjectDocumentSummariesForUser(
       take: take + 1
     });
     const hasNextPage = records.length > take;
-    const documents = records.slice(0, take).map(toProjectDocumentListItem);
+    const visibleRecords = records.slice(0, take);
+    const indexedChunkCountsByDocumentId = await getDashboardIndexedChunkCountsForDocuments(
+      visibleRecords.map((membership) => membership.document.id)
+    );
+    const documents = visibleRecords.map((membership) => toProjectDocumentListItem(membership, indexedChunkCountsByDocumentId));
 
     return {
       documents,
@@ -1860,8 +2426,12 @@ export async function listProjectDocumentSummariesForUser(
     prisma.projectDocument.count({ where })
   ]);
 
+  const indexedChunkCountsByDocumentId = await getDashboardIndexedChunkCountsForDocuments(
+    documents.map((membership) => membership.document.id)
+  );
+
   return {
-    documents: documents.map(toProjectDocumentListItem),
+    documents: documents.map((membership) => toProjectDocumentListItem(membership, indexedChunkCountsByDocumentId)),
     totalCount,
     hasNextPage: skip + documents.length < totalCount,
     totalCountExact: true
@@ -2222,6 +2792,111 @@ function toChecklistRunDetails(run: DocumentChecklistRunRecord): ChecklistRunDet
   };
 }
 
+function toChecklistRunSummary(run: DocumentChecklistRunSummaryRecord): ChecklistRunSummary {
+  return {
+    id: run.id,
+    documentId: run.documentId,
+    templateId: run.template.id,
+    templateKey: run.template.key,
+    templateName: run.template.name,
+    templateVersion: run.template.version,
+    status: run.status,
+    failureReason: run.failureReason,
+    totalQuestions: run.totalQuestions,
+    completedQuestions: run.completedQuestions,
+    verifiedFindingCount: run.verifiedFindingCount,
+    missingEvidenceCount: run.missingEvidenceCount,
+    citationSupportRate: run.citationSupportRate,
+    averageConfidence: run.averageConfidence,
+    startedAt: run.startedAt.toISOString(),
+    completedAt: run.completedAt?.toISOString() ?? null,
+    failedAt: run.failedAt?.toISOString() ?? null,
+    createdAt: run.createdAt.toISOString(),
+    updatedAt: run.updatedAt.toISOString(),
+    findingCount: run._count.findings
+  };
+}
+
+function toChecklistFindingListItem(
+  finding: DocumentChecklistFindingListRecord,
+  verifiedCitationCount: number
+): ChecklistFindingListItem {
+  const primaryCitation = finding.citations[0] ?? null;
+
+  return {
+    id: finding.id,
+    questionId: finding.question.id,
+    questionKey: finding.question.key,
+    questionLabel: finding.question.label,
+    questionPrompt: finding.question.prompt,
+    questionPosition: finding.question.position,
+    status: finding.status,
+    executionStatus: finding.executionStatus,
+    riskLevel: finding.riskLevel,
+    answer: finding.answer,
+    rationale: finding.rationale,
+    confidence: finding.confidence,
+    citationQuoteVerified: finding.citationQuoteVerified,
+    evidenceMissing: finding.evidenceMissing,
+    qualityIssues: qualityIssuesFromJson(finding.qualityIssues),
+    reviewerStatus: finding.reviewerStatus,
+    reviewerNote: finding.reviewerNote,
+    reviewedBy: finding.reviewedBy,
+    reviewedAt: finding.reviewedAt?.toISOString() ?? null,
+    createdAt: finding.createdAt.toISOString(),
+    updatedAt: finding.updatedAt.toISOString(),
+    citationCount: finding._count.citations,
+    verifiedCitationCount,
+    primaryCitation: primaryCitation
+      ? {
+          pageNumber: primaryCitation.pageNumber,
+          section: primaryCitation.section,
+          chunkPosition: primaryCitation.chunkPosition
+        }
+      : null
+  };
+}
+
+function toChecklistFindingCitation(citation: DocumentChecklistFindingCitationRecord): ChecklistFindingCitationsResponse["citations"][number] {
+  return {
+    id: citation.id,
+    chunkId: citation.chunkId,
+    citationIndex: citation.citationIndex,
+    quotedText: citation.quotedText,
+    pageNumber: citation.pageNumber,
+    section: citation.section,
+    chunkPosition: citation.chunkPosition,
+    relevanceScore: citation.relevanceScore,
+    verified: citation.verified
+  };
+}
+
+function toDocumentWorkspaceStatus(document: DocumentDetails): DocumentWorkspaceStatus {
+  return {
+    id: document.id,
+    fileName: document.fileName,
+    displayName: document.displayName,
+    description: document.description,
+    project: document.project,
+    mimeType: document.mimeType,
+    sizeBytes: document.sizeBytes,
+    documentType: document.documentType,
+    status: document.status,
+    processingRunId: document.processingRunId,
+    uploadDate: document.uploadDate,
+    updatedAt: document.updatedAt,
+    contentLoaded: document.contentLoaded,
+    workspaceLoaded: true,
+    pageCount: document.pageCount,
+    failureReason: document.failureReason,
+    extraction: document.extraction,
+    artifacts: document.artifacts,
+    chunkCount: document.chunkCount,
+    indexingProgress: document.indexingProgress,
+    processingState: document.processingState
+  };
+}
+
 function toDocumentWorkspaceShellDetails(
   document: DocumentWorkspaceShellRecord,
   indexingProgress: DocumentIndexingProgress,
@@ -2232,6 +2907,7 @@ function toDocumentWorkspaceShellDetails(
     fileName: document.fileName,
     displayName: document.displayName,
     description: document.description,
+    project: getDocumentProjectReference(document),
     mimeType: document.mimeType,
     sizeBytes: document.sizeBytes,
     documentType: document.documentType,
@@ -2275,6 +2951,7 @@ export async function getOwnedDocumentDetails(documentId: string, userId: string
       fileName: true,
       displayName: true,
       description: true,
+      projectMemberships: DOCUMENT_PROJECT_MEMBERSHIPS_SELECT,
       mimeType: true,
       sizeBytes: true,
       documentType: true,
@@ -2372,6 +3049,7 @@ export async function getOwnedDocumentDetails(documentId: string, userId: string
     fileName: document.fileName,
     displayName: document.displayName,
     description: document.description,
+    project: getDocumentProjectReference(document),
     mimeType: document.mimeType,
     sizeBytes: document.sizeBytes,
     documentType: document.documentType,
@@ -2417,7 +3095,11 @@ export async function getOwnedDocumentDetails(documentId: string, userId: string
   };
 }
 
-export async function getOwnedDocumentWorkspaceShell(documentId: string, userId: string): Promise<DocumentDetails> {
+export async function getOwnedDocumentWorkspaceShell(
+  documentId: string,
+  userId: string,
+  options: { allowIndexedChunkCountFallback?: boolean } = {}
+): Promise<DocumentDetails> {
   const prisma = getPrisma();
 
   const document = await prisma.document.findFirst({
@@ -2433,7 +3115,9 @@ export async function getOwnedDocumentWorkspaceShell(documentId: string, userId:
     throw notFound("Document");
   }
 
-  const indexingProgress = await getDocumentIndexingProgress(prisma, document, document.id, document._count.chunks);
+  const indexingProgress = await getDocumentIndexingProgress(prisma, document, document.id, document._count.chunks, {
+    allowIndexedChunkCountFallback: options.allowIndexedChunkCountFallback
+  });
 
   return toDocumentWorkspaceShellDetails(document, indexingProgress, false);
 }
@@ -2447,51 +3131,40 @@ export async function getOwnedDocumentWorkspaceSummary(documentId: string, userI
       userId,
       archivedAt: null
     },
+    select: DOCUMENT_WORKSPACE_SHELL_SELECT
+  });
+
+  if (!document) {
+    throw notFound("Document");
+  }
+
+  const indexingProgress = await getDocumentIndexingProgress(prisma, document, document.id, document._count.chunks, {
+    allowIndexedChunkCountFallback: false
+  });
+
+  return toDocumentWorkspaceShellDetails(document, indexingProgress, true);
+}
+
+export async function getOwnedDocumentProcessingStatus(documentId: string, userId: string): Promise<DocumentWorkspaceStatus> {
+  const document = await getOwnedDocumentWorkspaceShell(documentId, userId);
+
+  return toDocumentWorkspaceStatus(document);
+}
+
+export async function getOwnedLatestChecklistRunSummary(
+  documentId: string,
+  userId: string
+): Promise<LatestChecklistRunSummaryResponse> {
+  const prisma = getPrisma();
+
+  const document = await prisma.document.findFirst({
+    where: {
+      id: documentId,
+      userId,
+      archivedAt: null
+    },
     select: {
-      id: true,
-      fileName: true,
-      displayName: true,
-      description: true,
-      mimeType: true,
-      sizeBytes: true,
-      documentType: true,
-      status: true,
-      processingRunId: true,
-      pageCount: true,
-      failureReason: true,
-      processingStages: DOCUMENT_PROCESSING_STAGES_SELECT,
-      createdAt: true,
-      updatedAt: true,
-      extraction: {
-        select: {
-          type: true,
-          confidence: true,
-          updatedAt: true
-        }
-      },
-      artifacts: {
-        select: {
-          id: true,
-          type: true,
-          currentVersionId: true
-        },
-        orderBy: { createdAt: "asc" }
-      },
-      _count: {
-        select: {
-          chunks: true
-        }
-      },
-      checklistRuns: {
-        where: {
-          userId
-        },
-        orderBy: {
-          createdAt: "desc"
-        },
-        take: 1,
-        select: DOCUMENT_CHECKLIST_RUN_SELECT
-      }
+      id: true
     }
   });
 
@@ -2499,39 +3172,241 @@ export async function getOwnedDocumentWorkspaceSummary(documentId: string, userI
     throw notFound("Document");
   }
 
-  const indexingProgress = await getDocumentIndexingProgress(prisma, document, document.id, document._count.chunks);
+  const run = await prisma.checklistRun.findFirst({
+    where: {
+      documentId,
+      userId
+    },
+    orderBy: {
+      createdAt: "desc"
+    },
+    select: DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT
+  });
 
   return {
-    id: document.id,
-    fileName: document.fileName,
-    displayName: document.displayName,
-    description: document.description,
-    mimeType: document.mimeType,
-    sizeBytes: document.sizeBytes,
-    documentType: document.documentType,
-    status: document.status,
-    processingRunId: document.processingRunId,
-    uploadDate: document.createdAt.toISOString(),
-    updatedAt: document.updatedAt.toISOString(),
-    rawText: null,
-    contentLoaded: false,
-    workspaceLoaded: true,
-    pageCount: document.pageCount,
-    failureReason: document.failureReason,
-    extraction: document.extraction
-      ? {
-          type: document.extraction.type,
-          fields: null,
-          confidence: document.extraction.confidence,
-          updatedAt: document.extraction.updatedAt.toISOString()
+    documentId,
+    run: run ? toChecklistRunSummary(run) : null
+  };
+}
+
+async function listChecklistRunFindingsForRun(
+  prisma: PrismaClient,
+  input: {
+    documentId: string;
+    runId: string;
+    cursor?: string | null;
+    take?: number;
+  }
+): Promise<ChecklistFindingListResponse> {
+  const take = normalizeChecklistFindingListTake(input.take);
+
+  const records = await prisma.checklistFinding.findMany({
+    where: {
+      runId: input.runId,
+      documentId: input.documentId
+    },
+    orderBy: [
+      {
+        question: {
+          position: "asc"
         }
-      : null,
-    artifacts: document.artifacts,
-    chunkCount: indexingProgress.totalChunks,
-    indexingProgress,
-    processingState: buildDocumentProcessingState(document, indexingProgress),
-    recentMessages: [],
-    checklistRun: document.checklistRuns[0] ? toChecklistRunDetails(document.checklistRuns[0]) : null
+      },
+      {
+        id: "asc"
+      }
+    ],
+    cursor: input.cursor ? { id: input.cursor } : undefined,
+    skip: input.cursor ? 1 : 0,
+    take: take + 1,
+    select: {
+      ...DOCUMENT_CHECKLIST_FINDING_LIST_SELECT,
+      citations: {
+        where: {
+          documentId: input.documentId
+        },
+        orderBy: {
+          citationIndex: "asc"
+        },
+        take: 1,
+        select: {
+          pageNumber: true,
+          section: true,
+          chunkPosition: true
+        }
+      },
+      _count: {
+        select: {
+          citations: {
+            where: {
+              documentId: input.documentId
+            }
+          }
+        }
+      }
+    }
+  });
+
+  const visibleRecords = records.slice(0, take);
+  const findingIds = visibleRecords.map((finding) => finding.id);
+  const verifiedCitationCounts = findingIds.length > 0
+    ? await prisma.checklistFindingCitation.groupBy({
+        by: ["findingId"],
+        where: {
+          findingId: {
+            in: findingIds
+          },
+          documentId: input.documentId,
+          verified: true
+        },
+        _count: {
+          _all: true
+        }
+      })
+    : [];
+  const verifiedCitationCountsByFindingId = new Map(
+    verifiedCitationCounts.map((count) => [count.findingId, count._count._all])
+  );
+  const hasMore = records.length > take;
+
+  return {
+    documentId: input.documentId,
+    runId: input.runId,
+    findings: visibleRecords.map((finding) =>
+      toChecklistFindingListItem(finding, verifiedCitationCountsByFindingId.get(finding.id) ?? 0)
+    ),
+    nextCursor: hasMore ? visibleRecords[visibleRecords.length - 1]?.id ?? null : null,
+    hasMore
+  };
+}
+
+export async function getOwnedLatestChecklistRunWorkspace(input: {
+  documentId: string;
+  userId: string;
+  take?: number;
+}): Promise<LatestChecklistRunWorkspaceResponse> {
+  const prisma = getPrisma();
+
+  const document = await prisma.document.findFirst({
+    where: {
+      id: input.documentId,
+      userId: input.userId,
+      archivedAt: null
+    },
+    select: {
+      id: true
+    }
+  });
+
+  if (!document) {
+    throw notFound("Document");
+  }
+
+  const run = await prisma.checklistRun.findFirst({
+    where: {
+      documentId: input.documentId,
+      userId: input.userId
+    },
+    orderBy: {
+      createdAt: "desc"
+    },
+    select: DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT
+  });
+
+  if (!run) {
+    return {
+      documentId: input.documentId,
+      run: null,
+      findings: null
+    };
+  }
+
+  return {
+    documentId: input.documentId,
+    run: toChecklistRunSummary(run),
+    findings: await listChecklistRunFindingsForRun(prisma, {
+      documentId: input.documentId,
+      runId: run.id,
+      take: input.take
+    })
+  };
+}
+
+export async function listOwnedChecklistRunFindings(input: {
+  documentId: string;
+  runId: string;
+  userId: string;
+  cursor?: string | null;
+  take?: number;
+}): Promise<ChecklistFindingListResponse> {
+  const prisma = getPrisma();
+
+  const run = await prisma.checklistRun.findFirst({
+    where: {
+      id: input.runId,
+      documentId: input.documentId,
+      userId: input.userId,
+      document: {
+        archivedAt: null
+      }
+    },
+    select: {
+      id: true
+    }
+  });
+
+  if (!run) {
+    throw notFound("Checklist run");
+  }
+
+  return listChecklistRunFindingsForRun(prisma, {
+    documentId: input.documentId,
+    runId: input.runId,
+    cursor: input.cursor,
+    take: input.take
+  });
+}
+
+export async function getOwnedChecklistFindingCitations(input: {
+  documentId: string;
+  findingId: string;
+  userId: string;
+}): Promise<ChecklistFindingCitationsResponse> {
+  const prisma = getPrisma();
+
+  const finding = await prisma.checklistFinding.findFirst({
+    where: {
+      id: input.findingId,
+      documentId: input.documentId,
+      run: {
+        documentId: input.documentId,
+        userId: input.userId,
+        document: {
+          archivedAt: null
+        }
+      }
+    },
+    select: {
+      id: true,
+      citations: {
+        where: {
+          documentId: input.documentId
+        },
+        orderBy: {
+          citationIndex: "asc"
+        },
+        select: DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT
+      }
+    }
+  });
+
+  if (!finding) {
+    throw notFound("Checklist finding");
+  }
+
+  return {
+    documentId: input.documentId,
+    findingId: input.findingId,
+    citations: finding.citations.map(toChecklistFindingCitation)
   };
 }
 
@@ -2772,6 +3647,7 @@ export async function claimDocumentForProcessing(input: {
     document: claimedDocument,
     processingRunId,
     previousStatus: document.status,
+    previousFailureReason: document.failureReason,
     queueStartedAt,
     workerClaimedAt: now
   };

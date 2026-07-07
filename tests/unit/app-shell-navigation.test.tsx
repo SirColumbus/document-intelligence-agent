@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { AppShellNavigation } from "@/components/app-shell-navigation";
+import { clearRouteIntentPrefetchCache } from "@/components/route-intent-link";
 
 jest.mock("next/link", () => ({
   __esModule: true,
@@ -21,50 +23,72 @@ jest.mock("next/link", () => ({
 }));
 
 let mockPathname: string | null = "/dashboard";
+const mockPrefetch = jest.fn();
 
 jest.mock("next/navigation", () => ({
-  usePathname: () => mockPathname
+  usePathname: () => mockPathname,
+  useRouter: () => ({
+    prefetch: mockPrefetch
+  })
 }));
 
-function renderNavigation(): void {
-  render(<AppShellNavigation fallbackActive="home" />);
+function renderNavigation(props?: Partial<ComponentProps<typeof AppShellNavigation>>): void {
+  render(<AppShellNavigation fallbackActive="home" {...props} />);
 }
 
 function getLink(label: string): HTMLElement {
   return screen.getByRole("link", { name: new RegExp(label) });
 }
 
-function getButton(label: string): HTMLElement {
-  return screen.getByRole("button", { name: new RegExp(label) });
-}
-
 beforeEach(() => {
   mockPathname = "/dashboard";
+  mockPrefetch.mockClear();
+  clearRouteIntentPrefetchCache();
+  jest.useRealTimers();
 });
 
 test("renders the left navigation in the workspace order", () => {
   renderNavigation();
 
-  const labels = [
-    getButton("Dashboard").textContent,
-    ...screen.getAllByRole("link").map((link) => link.textContent)
-  ];
+  const labels = screen.getAllByRole("link").map((link) => link.textContent);
 
-  expect(labels).toEqual(["Dashboard", "Projects", "Documents", "MATRIX", "Runs", "Settings"]);
-  expect(getButton("Dashboard")).toBeDisabled();
+  expect(labels).toEqual(["Projects", "Documents"]);
   expect(getLink("Projects")).toHaveAttribute("href", "/dashboard/projects");
   expect(getLink("Documents")).toHaveAttribute("href", "/dashboard/documents");
-  expect(getLink("MATRIX")).toHaveAttribute("href", "/matrix");
-  expect(getLink("Runs")).toHaveAttribute("href", "/dashboard/runs");
-  expect(getLink("Settings")).toHaveAttribute("href", "/settings");
+  expect(screen.queryByRole("button", { name: /Dashboard/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /MATRIX/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /Runs/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /Settings/ })).not.toBeInTheDocument();
 });
 
 test("does not prefetch dynamic workspace routes from the side navigation", () => {
   renderNavigation();
 
-  for (const label of ["Projects", "Documents", "MATRIX", "Runs", "Settings"]) {
+  for (const label of ["Projects", "Documents"]) {
     expect(getLink(label)).toHaveAttribute("data-prefetch", "false");
   }
+});
+
+test("prefetches side navigation routes on user intent", () => {
+  renderNavigation();
+
+  fireEvent.pointerEnter(getLink("Documents"));
+  fireEvent.focus(getLink("Documents"));
+
+  expect(mockPrefetch).toHaveBeenCalledTimes(1);
+  expect(mockPrefetch).toHaveBeenCalledWith("/dashboard/documents");
+});
+
+test("warms primary workspace routes after the authenticated shell mounts", () => {
+  jest.useFakeTimers();
+  renderNavigation({ enableWarmup: true });
+
+  act(() => {
+    jest.runOnlyPendingTimers();
+  });
+
+  expect(mockPrefetch).toHaveBeenCalledWith("/dashboard/projects");
+  expect(mockPrefetch).toHaveBeenCalledWith("/dashboard/documents");
 });
 
 test.each([
@@ -73,9 +97,6 @@ test.each([
   ["/dashboard/documents/document_123", "Documents"],
   ["/dashboard/pipelines", "Documents"],
   ["/dashboard/pipelines/document_123", "Documents"],
-  ["/matrix", "MATRIX"],
-  ["/dashboard/runs", "Runs"],
-  ["/settings", "Settings"]
 ])("marks %s as active on the matching left navigation item", (pathname, label) => {
   mockPathname = pathname;
   renderNavigation();

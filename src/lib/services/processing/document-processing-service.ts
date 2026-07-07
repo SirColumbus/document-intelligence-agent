@@ -25,7 +25,11 @@ import {
 import { extractRawText } from "@/lib/services/ocr-service";
 import { detectDocumentTypeFromText, extractStructuredFieldsForDocumentType } from "@/lib/services/extraction-service";
 import { prepareDocumentChunks, replaceDocumentChunks } from "@/lib/services/chunking-service";
-import { indexDocumentChunks } from "@/lib/services/rag-service";
+import {
+  getDocumentEmbeddingIndexingProgress,
+  indexDocumentChunks,
+  type IndexDocumentChunksResult
+} from "@/lib/services/rag-service";
 import {
   DOCUMENT_EMBEDDING_QUEUE_FAILURE_REASON,
   enqueueDocumentEmbeddingIndexing
@@ -52,6 +56,7 @@ export type ContinueDocumentEmbeddingIndexingInput = {
   documentId: string;
   userId: string;
   processingRunId: string;
+  indexingSliceSize?: number;
 };
 
 export type ContinueDocumentEmbeddingIndexingResult = {
@@ -119,12 +124,20 @@ const RECOVERY_STAGE_ORDER = [
   "METADATA_EXTRACTION"
 ] as const satisfies readonly DocumentProcessingStageType[];
 
+export const EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE = 32;
+const EMBEDDING_INDEXING_RECOVERY_MAX_SLICES = 100;
+
 type RecoverableDocumentStage = {
   processingRunId: string;
   stage: DocumentProcessingStageType;
 };
 
 type ProcessingStageMetrics = NonNullable<Parameters<typeof completeDocumentProcessingStage>[0]["metrics"]>;
+type RecoverableEmbeddingIndexingProgress = {
+  indexedChunkCount: number;
+  remainingUnembeddedChunkCount: number;
+  totalChunkCount: number;
+};
 
 function getFailureReason(error: unknown): string {
   if (error instanceof AppError && error.message.trim().length > 0) {
@@ -215,6 +228,91 @@ function createStageFailureError(stage: ProcessingStage, error: unknown): AppErr
   return new AppError(`${config.label} failed. Please retry document processing.`, "PROCESSING_FAILED", 500, {
     stage
   });
+}
+
+function isEmbeddingIndexingFailureReason(failureReason: string | null): boolean {
+  return typeof failureReason === "string" && /embedding/i.test(failureReason);
+}
+
+async function getRecoverableEmbeddingIndexingProgress(input: {
+  documentId: string;
+  previousStatus: string;
+  previousFailureReason: string | null;
+}): Promise<RecoverableEmbeddingIndexingProgress | null> {
+  if (input.previousStatus !== "FAILED" || !isEmbeddingIndexingFailureReason(input.previousFailureReason)) {
+    return null;
+  }
+
+  const progress = await getDocumentEmbeddingIndexingProgress(input.documentId);
+  if (progress.totalChunkCount === 0 || progress.unembeddedChunkCount === 0) {
+    return null;
+  }
+
+  return {
+    indexedChunkCount: progress.indexedChunkCount,
+    remainingUnembeddedChunkCount: progress.unembeddedChunkCount,
+    totalChunkCount: progress.totalChunkCount
+  };
+}
+
+async function skipPreservedExtractionStages(input: {
+  documentId: string;
+  processingRunId: string;
+  progress: RecoverableEmbeddingIndexingProgress;
+}): Promise<void> {
+  await skipDocumentProcessingStage({
+    documentId: input.documentId,
+    processingRunId: input.processingRunId,
+    stage: "TEXT_EXTRACTION"
+  });
+  await skipDocumentProcessingStage({
+    documentId: input.documentId,
+    processingRunId: input.processingRunId,
+    stage: "CHUNKING",
+    metrics: {
+      chunkCount: input.progress.totalChunkCount,
+      indexedChunkCount: input.progress.indexedChunkCount
+    }
+  });
+}
+
+async function indexDocumentChunksForProcessing(input: {
+  documentId: string;
+  indexingSliceSize?: number;
+  onBatchIndexed: NonNullable<Parameters<typeof indexDocumentChunks>[0]["onBatchIndexed"]>;
+}): Promise<IndexDocumentChunksResult> {
+  if (input.indexingSliceSize === undefined) {
+    return indexDocumentChunks({
+      documentId: input.documentId,
+      onBatchIndexed: input.onBatchIndexed
+    });
+  }
+
+  let combinedResult: IndexDocumentChunksResult | null = null;
+  let totalNewlyIndexedChunkCount = 0;
+
+  for (let iteration = 0; iteration < EMBEDDING_INDEXING_RECOVERY_MAX_SLICES; iteration += 1) {
+    const result = await indexDocumentChunks({
+      documentId: input.documentId,
+      limit: input.indexingSliceSize,
+      onBatchIndexed: input.onBatchIndexed
+    });
+    totalNewlyIndexedChunkCount += result.newlyIndexedChunkCount;
+    combinedResult = {
+      ...result,
+      newlyIndexedChunkCount: totalNewlyIndexedChunkCount
+    };
+
+    if (result.remainingUnembeddedChunkCount === 0 || result.sliceChunkCount === 0) {
+      return combinedResult;
+    }
+
+    if (result.newlyIndexedChunkCount === 0) {
+      throw new AppError("Embedding indexing made no progress. Please retry document processing.", "PROCESSING_FAILED", 502);
+    }
+  }
+
+  throw new AppError("Embedding indexing did not finish before the recovery limit. Please retry document processing.", "PROCESSING_FAILED", 502);
 }
 
 function stageFailureLogContext(error: unknown): LogContext {
@@ -597,6 +695,62 @@ async function runOptionalMetadataExtraction(input: {
   }
 }
 
+async function queueOptionalMetadataExtraction(input: {
+  documentId: string;
+  userId: string;
+  processingRunId: string;
+  chunkCount?: number;
+}): Promise<boolean> {
+  try {
+    await enqueueDocumentMetadataExtraction({
+      documentId: input.documentId,
+      userId: input.userId,
+      processingRunId: input.processingRunId
+    });
+
+    return true;
+  } catch (metadataQueueError) {
+    const stageError = new AppError(DOCUMENT_METADATA_EXTRACTION_QUEUE_FAILURE_REASON, "PROCESSING_FAILED", 502);
+    const failedAt = new Date();
+    const metrics = {
+      ...(input.chunkCount !== undefined ? { chunkCount: input.chunkCount } : {}),
+      durationMs: 0
+    };
+    logServerError("Optional metadata extraction queue unavailable.", metadataQueueError, {
+      documentId: input.documentId,
+      processingRunId: input.processingRunId
+    });
+
+    try {
+      await failDocumentProcessingStage({
+        documentId: input.documentId,
+        processingRunId: input.processingRunId,
+        stage: "METADATA_EXTRACTION",
+        failureReason: stageError.message,
+        metrics
+      });
+      await recordFailedDocumentProcessingPhaseTiming({
+        userId: input.userId,
+        documentId: input.documentId,
+        processingRunId: input.processingRunId,
+        stage: "METADATA_EXTRACTION",
+        startedAt: failedAt,
+        now: failedAt,
+        metrics,
+        error: stageError,
+        errorCode: stageError.code
+      });
+    } catch (stagePersistenceError) {
+      logServerError("Could not mark optional metadata extraction queue failure.", stagePersistenceError, {
+        documentId: input.documentId,
+        processingRunId: input.processingRunId
+      });
+    }
+
+    return false;
+  }
+}
+
 export async function processDocument(input: ProcessDocumentInput): Promise<ProcessDocumentResult> {
   const claim = await claimDocumentForProcessing(input);
 
@@ -607,7 +761,7 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
     };
   }
 
-  const { document, processingRunId, previousStatus } = claim;
+  const { document, processingRunId, previousStatus, previousFailureReason } = claim;
 
   try {
     await recordAuditEvent({
@@ -653,6 +807,36 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
         } : {})
       }
     });
+
+    const embeddingRecoveryProgress = await getRecoverableEmbeddingIndexingProgress({
+      documentId: document.id,
+      previousStatus,
+      previousFailureReason
+    });
+    if (embeddingRecoveryProgress) {
+      await skipPreservedExtractionStages({
+        documentId: document.id,
+        processingRunId,
+        progress: embeddingRecoveryProgress
+      });
+      await enqueueDocumentEmbeddingIndexing({
+        documentId: document.id,
+        userId: input.userId,
+        processingRunId,
+        indexingSliceSize: EMBEDDING_INDEXING_RECOVERY_SLICE_SIZE
+      });
+      logServerInfo("Document processing resumed partial embedding indexing.", {
+        documentId: document.id,
+        processingRunId,
+        chunkCount: embeddingRecoveryProgress.totalChunkCount,
+        indexedChunkCount: embeddingRecoveryProgress.indexedChunkCount
+      });
+
+      return {
+        documentId: document.id,
+        status: "PROCESSING"
+      };
+    }
 
     const ocrResult = await runProcessingStage({
       userId: input.userId,
@@ -762,58 +946,10 @@ export async function processDocument(input: ProcessDocumentInput): Promise<Proc
       throw stageError;
     }
 
-    let metadataQueued = false;
-    try {
-      await enqueueDocumentMetadataExtraction({
-        documentId: document.id,
-        userId: input.userId,
-        processingRunId
-      });
-      metadataQueued = true;
-    } catch (metadataQueueError) {
-      const stageError = new AppError(DOCUMENT_METADATA_EXTRACTION_QUEUE_FAILURE_REASON, "PROCESSING_FAILED", 502);
-      const failedAt = new Date();
-      const metrics = {
-        chunkCount: chunks.length,
-        durationMs: 0
-      };
-      logServerError("Optional metadata extraction queue unavailable.", metadataQueueError, {
-        documentId: document.id,
-        processingRunId
-      });
-
-      try {
-        await failDocumentProcessingStage({
-          documentId: document.id,
-          processingRunId,
-          stage: "METADATA_EXTRACTION",
-          failureReason: stageError.message,
-          metrics
-        });
-        await recordFailedDocumentProcessingPhaseTiming({
-          userId: input.userId,
-          documentId: document.id,
-          processingRunId,
-          stage: "METADATA_EXTRACTION",
-          startedAt: failedAt,
-          now: failedAt,
-          metrics,
-          error: stageError,
-          errorCode: stageError.code
-        });
-      } catch (stagePersistenceError) {
-        logServerError("Could not mark optional metadata extraction queue failure.", stagePersistenceError, {
-          documentId: document.id,
-          processingRunId
-        });
-      }
-    }
-
     logServerInfo("Document processing queued embedding indexing.", {
       documentId: document.id,
       processingRunId,
-      chunkCount: chunks.length,
-      metadataQueued
+      chunkCount: chunks.length
     });
 
     return {
@@ -875,8 +1011,9 @@ export async function continueDocumentEmbeddingIndexing(
       documentId: document.id,
       processingRunId: input.processingRunId,
       action: async () => {
-        const result = await indexDocumentChunks({
+        const result = await indexDocumentChunksForProcessing({
           documentId: document.id,
+          indexingSliceSize: input.indexingSliceSize,
           onBatchIndexed: async (progress) => {
             const touched = await heartbeatDocumentProcessingStage({
               documentId: document.id,
@@ -956,6 +1093,19 @@ export async function continueDocumentEmbeddingIndexing(
         embeddedChunkCount: indexingResult.indexedChunkCount,
         structuredExtractionStatus: document.extraction ? "COMPLETED" : "PENDING"
       }
+    });
+
+    const metadataQueued = await queueOptionalMetadataExtraction({
+      documentId: document.id,
+      userId: input.userId,
+      processingRunId: input.processingRunId,
+      chunkCount: indexingResult.totalChunkCount
+    });
+
+    logServerInfo("Document processing queued background metadata extraction.", {
+      documentId: document.id,
+      processingRunId: input.processingRunId,
+      metadataQueued
     });
 
     return {

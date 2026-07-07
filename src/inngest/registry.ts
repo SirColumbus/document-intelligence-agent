@@ -102,6 +102,14 @@ export const runProjectChecklistDocumentFunctionRegistration = {
   }
 } as const satisfies RegisteredInngestFunction;
 
+export const recoverProjectChecklistDocumentsFunctionRegistration = {
+  id: "recover-project-checklist-documents",
+  trigger: {
+    type: "cron",
+    schedule: "*/5 * * * *"
+  }
+} as const satisfies RegisteredInngestFunction;
+
 export const storageCleanupFunctionRegistration = {
   id: "storage-cleanup",
   trigger: {
@@ -120,5 +128,14 @@ export const inngestFunctionRegistrations = [
   runChecklistFunctionRegistration,
   runProjectChecklistFunctionRegistration,
   runProjectChecklistDocumentFunctionRegistration,
+  recoverProjectChecklistDocumentsFunctionRegistration,
   storageCleanupFunctionRegistration
 ] as const satisfies readonly RegisteredInngestFunction[];
+
+export function getActiveInngestFunctionRegistrations(input: {
+  scheduledFunctionsEnabled: boolean;
+}) {
+  return input.scheduledFunctionsEnabled
+    ? inngestFunctionRegistrations
+    : inngestFunctionRegistrations.filter((registration) => registration.trigger.type !== "cron");
+}

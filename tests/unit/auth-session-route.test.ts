@@ -50,7 +50,7 @@ type MockGetUserResult =
       data: {
         user: null;
       };
-      error: Error;
+      error: unknown;
     };
 
 const createClientMock = createClient as jest.MockedFunction<typeof createClient>;
@@ -110,7 +110,7 @@ describe("auth session route", () => {
     expect(getUserMock).toHaveBeenCalledWith("access-token");
     expect(setCookieMock).toHaveBeenCalledTimes(3);
     expect(setCookieMock).toHaveBeenCalledWith(APP_AUTH_SESSION_COOKIE, expect.stringMatching(/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/), expect.objectContaining({
-      maxAge: 600
+      maxAge: 3600
     }));
   });
 
@@ -148,6 +148,7 @@ describe("auth session route", () => {
       error: "You must be signed in to continue."
     });
     expect(response.status).toBe(401);
+    expect(getUserMock).toHaveBeenCalledTimes(1);
     expect(setCookieMock).not.toHaveBeenCalled();
   });
 
@@ -167,6 +168,67 @@ describe("auth session route", () => {
     });
     expect(response.status).toBe(503);
     expect(logServerErrorMock).toHaveBeenCalledWith("Supabase auth provider unavailable during session sync.", providerError);
+    expect(getUserMock).toHaveBeenCalledTimes(3);
+    expect(setCookieMock).not.toHaveBeenCalled();
+  });
+
+  it("retries transient Supabase Auth socket failures before setting session cookies", async () => {
+    getUserMock
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValueOnce({
+        data: {
+          user: {
+            id: "user_123",
+            email: "user@example.com",
+            user_metadata: {
+              name: "Test User"
+            }
+          }
+        },
+        error: null
+      });
+
+    const response = await POST(createJsonRequest({
+      accessToken: "access-token",
+      refreshToken: "refresh-token",
+      expiresIn: 3600
+    }));
+
+    await expect(response.json()).resolves.toEqual({ ok: true });
+    expect(response.status).toBe(200);
+    expect(getUserMock).toHaveBeenCalledTimes(2);
+    expect(logServerErrorMock).not.toHaveBeenCalled();
+    expect(setCookieMock).toHaveBeenCalledWith(APP_AUTH_SESSION_COOKIE, expect.stringMatching(/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/), expect.objectContaining({
+      maxAge: 3600
+    }));
+  });
+
+  it("returns a controlled unavailable response when Supabase Auth reports a retryable fetch failure", async () => {
+    const providerError = {
+      name: "AuthRetryableFetchError",
+      message: "fetch failed",
+      status: 0
+    };
+    getUserMock.mockResolvedValue({
+      data: {
+        user: null
+      },
+      error: providerError
+    });
+
+    const response = await POST(createJsonRequest({
+      accessToken: "access-token",
+      refreshToken: "refresh-token",
+      expiresIn: 3600
+    }));
+
+    await expect(response.json()).resolves.toMatchObject({
+      code: "INTERNAL_ERROR",
+      error: "Authentication provider is temporarily unavailable. Please try again."
+    });
+    expect(response.status).toBe(503);
+    expect(logServerErrorMock).toHaveBeenCalledWith("Supabase auth provider unavailable during session sync.", providerError);
+    expect(getUserMock).toHaveBeenCalledTimes(3);
     expect(setCookieMock).not.toHaveBeenCalled();
   });
 

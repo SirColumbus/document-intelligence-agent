@@ -1,25 +1,26 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { listDocumentSummariesForUser } from "@/lib/services/document-service";
+import { listDocumentTableSummariesForUser } from "@/lib/services/document-service";
 import { UploadDocumentsDialog } from "@/components/upload-documents-dialog";
 import { DocumentIntentLink } from "@/components/document-intent-link";
 import { LibraryFilterBar, type LibraryCreatedFilter, type LibraryStatusFilter } from "@/components/library-filter-bar";
-import { LibraryUpdateNotice } from "@/components/library-update-notice";
 import { DocumentRowActions } from "@/components/document-row-actions";
 import { StatusBadge } from "@/components/status-badge";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
 import type { DocumentSummary } from "@/types/api";
 
-const DOCUMENTS_PAGE_SIZE = 50;
+const DOCUMENTS_PAGE_SIZE = 12;
 const DOCUMENTS_PATH = "/dashboard/documents";
+export const unstable_dynamicStaleTime = 300;
 
 type DocumentsPageProps = {
   searchParams: Promise<{
     q?: string | string[];
     created?: string | string[];
     status?: string | string[];
-    page?: string | string[];
+    after?: string | string[];
+    before?: string | string[];
   }>;
 };
 
@@ -27,7 +28,8 @@ type DocumentQueryState = {
   query: string;
   created: LibraryCreatedFilter;
   status: LibraryStatusFilter;
-  currentPage: number;
+  after: string | null;
+  before: string | null;
 };
 
 function formatDate(value: string): string {
@@ -101,16 +103,17 @@ function createdFilterStart(created: LibraryCreatedFilter): Date | null {
   return start;
 }
 
-function parsePage(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return 1;
-  }
-
-  return parsed;
+function normalizeCursorParam(value: string): string | null {
+  const cursor = value.trim();
+  return cursor.length > 0 ? cursor : null;
 }
 
-function buildDocumentsHref(query: string, created: LibraryCreatedFilter, status: LibraryStatusFilter, page: number): string {
+function buildDocumentsHref(
+  query: string,
+  created: LibraryCreatedFilter,
+  status: LibraryStatusFilter,
+  cursor: { direction: "after" | "before"; value: string } | null = null
+): string {
   const params = new URLSearchParams();
 
   if (query.trim().length > 0) {
@@ -125,8 +128,8 @@ function buildDocumentsHref(query: string, created: LibraryCreatedFilter, status
     params.set("status", status);
   }
 
-  if (page > 1) {
-    params.set("page", String(page));
+  if (cursor) {
+    params.set(cursor.direction, cursor.value);
   }
 
   const search = params.toString();
@@ -155,23 +158,34 @@ export async function DocumentsTable({
   state: DocumentQueryState;
   userId: string;
 }): Promise<JSX.Element> {
-  const { query, created, status, currentPage } = state;
-  const { documents, hasNextPage } = await listDocumentSummariesForUser(userId, {
-    query,
-    createdFrom: createdFilterStart(created),
-    status: status === "all" ? null : status,
-    skip: (currentPage - 1) * DOCUMENTS_PAGE_SIZE,
-    take: DOCUMENTS_PAGE_SIZE,
-    includeTotalCount: false
-  });
+  const { query, created, status, after, before } = state;
+  const { documents, hasPreviousPage = false, hasNextPage, previousCursor = null, nextCursor = null } =
+    await listDocumentTableSummariesForUser(userId, {
+      query,
+      createdFrom: createdFilterStart(created),
+      status: status === "all" ? null : status,
+      after,
+      before,
+      take: DOCUMENTS_PAGE_SIZE,
+      includeTotalCount: false
+    });
   const isFiltered = hasActiveFilters(query, created, status);
-  const previousPageHref = buildDocumentsHref(query, created, status, currentPage - 1);
-  const nextPageHref = buildDocumentsHref(query, created, status, currentPage + 1);
-
+  const previousPageHref = previousCursor
+    ? buildDocumentsHref(query, created, status, {
+        direction: "before",
+        value: previousCursor
+      })
+    : null;
+  const nextPageHref = nextCursor
+    ? buildDocumentsHref(query, created, status, {
+        direction: "after",
+        value: nextCursor
+      })
+    : null;
   return (
     <>
       <section className="mt-[31px] overflow-x-auto">
-        <table className="w-full min-w-[1204px] table-fixed border-collapse">
+        <table className="w-full min-w-[1054px] table-fixed border-collapse">
           <colgroup>
             <col className="w-[40px]" />
             <col className="w-[180px]" />
@@ -179,7 +193,6 @@ export async function DocumentsTable({
             <col className="w-[160px]" />
             <col className="w-[170px]" />
             <col className="w-[120px]" />
-            <col className="w-[150px]" />
             <col className="w-[160px]" />
             <col className="w-[64px]" />
           </colgroup>
@@ -197,7 +210,6 @@ export async function DocumentsTable({
               <th className="h-10 px-3 align-middle font-medium">Project</th>
               <th className="h-10 px-3 align-middle font-medium">Type</th>
               <th className="h-10 px-3 align-middle font-medium">Status</th>
-              <th className="h-10 px-3 align-middle font-medium">Created</th>
               <th className="h-10 px-3 align-middle font-medium">Last updated</th>
               <th className="h-10 px-3 align-middle font-medium">
                 <span className="sr-only">Actions</span>
@@ -273,15 +285,6 @@ export async function DocumentsTable({
                       aria-label={`Open ${document.displayName}`}
                       className="flex h-12 items-center px-3 hover:text-[#111] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#777]"
                     >
-                      {formatDate(document.uploadDate)}
-                    </DocumentIntentLink>
-                  </td>
-                  <td className="h-12 p-0 align-middle">
-                    <DocumentIntentLink
-                      href={documentHref}
-                      aria-label={`Open ${document.displayName}`}
-                      className="flex h-12 items-center px-3 hover:text-[#111] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#777]"
-                    >
                       {formatDate(document.updatedAt)}
                     </DocumentIntentLink>
                   </td>
@@ -318,7 +321,7 @@ export async function DocumentsTable({
       </section>
 
       <div className="mt-[76px] flex gap-2">
-        {currentPage > 1 ? (
+        {hasPreviousPage && previousPageHref ? (
           <Link
             href={previousPageHref}
             prefetch={false}
@@ -337,7 +340,7 @@ export async function DocumentsTable({
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
         )}
-        {hasNextPage ? (
+        {hasNextPage && nextPageHref ? (
           <Link
             href={nextPageHref}
             prefetch={false}
@@ -367,19 +370,18 @@ export default async function DocumentsPage({ searchParams }: DocumentsPageProps
     redirect("/auth?mode=login");
   }
 
-  const { q, created: createdParam, status: statusParam, page: pageParam } = params;
+  const { q, created: createdParam, status: statusParam, after: afterParam, before: beforeParam } = params;
   const query = getSingleParam(q);
   const createdCandidate = getSingleParam(createdParam);
   const statusCandidate = getSingleParam(statusParam);
   const created = isCreatedFilter(createdCandidate) ? createdCandidate : "all";
   const status = isStatusFilter(statusCandidate) ? statusCandidate : "all";
-  const currentPage = parsePage(getSingleParam(pageParam));
-  const state = { query, created, status, currentPage } satisfies DocumentQueryState;
+  const before = normalizeCursorParam(getSingleParam(beforeParam));
+  const after = before ? null : normalizeCursorParam(getSingleParam(afterParam));
+  const state = { query, created, status, after, before } satisfies DocumentQueryState;
 
   return (
     <main className="min-h-screen bg-white text-[#171717]">
-      <LibraryUpdateNotice />
-
       <section className="px-[55px] pb-10 pt-7 max-md:px-5">
         <div className="flex items-start justify-between gap-6">
           <div>

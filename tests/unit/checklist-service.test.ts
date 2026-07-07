@@ -3,6 +3,7 @@ import { AppError } from "@/lib/api-error";
 import { getEnv } from "@/lib/env";
 import { getPrisma } from "@/lib/server/prisma";
 import { recordAuditEvent } from "@/lib/services/audit-service";
+import { ModelProviderBackpressureError } from "@/lib/services/model-call-service";
 import {
   CHECKLIST_QUESTION_CONCURRENCY,
   PROJECT_CHECKLIST_DOCUMENT_CONCURRENCY,
@@ -15,6 +16,7 @@ import {
   getProjectMatrixCellTrace,
   listProjectChecklistRunsForProject,
   mapWithBoundedConcurrency,
+  recoverProjectChecklistRunDocuments,
   runDocumentChecklist,
   runProjectChecklist,
   runProjectChecklistDocument,
@@ -49,7 +51,8 @@ jest.mock("@/lib/server/prisma", () => ({
 }));
 
 jest.mock("@/lib/server/logger", () => ({
-  logServerError: jest.fn()
+  logServerError: jest.fn(),
+  logServerInfo: jest.fn()
 }));
 
 jest.mock("@/lib/services/audit-service", () => ({
@@ -95,6 +98,19 @@ const chunk = {
 };
 
 type FixtureQuestion = typeof question;
+
+function buildOversizedOwnedDocumentChunks(): Array<Omit<typeof chunk, "similarity">> {
+  return [
+    {
+      id: "oversized_chunk_1",
+      documentId: "doc_123",
+      content: "Oversized checklist context. ".repeat(2_500),
+      pageNumber: 1,
+      section: "Large Document",
+      position: 1
+    }
+  ];
+}
 
 function findFixtureSentence(documentText: string, quote: string): string {
   const normalizedQuote = quote.replace(/\s+/g, " ").trim();
@@ -188,6 +204,63 @@ function getBatchQuestionIds(request: unknown): string[] {
     .filter((questionId): questionId is string => typeof questionId === "string");
 }
 
+function getBatchSourcePack(request: unknown): Record<string, unknown> {
+  const promptText = getClaudeRequestText(request);
+  const match = promptText.match(/<source_pack_json>\n([\s\S]+?)\n<\/source_pack_json>/);
+  if (!match?.[1]) {
+    return {};
+  }
+
+  const parsed: unknown = JSON.parse(match[1]);
+  return isRecord(parsed) ? parsed : {};
+}
+
+function getBatchSourcePackSources(request: unknown): unknown[] {
+  const sourcePack = getBatchSourcePack(request);
+  return Array.isArray(sourcePack.sources) ? sourcePack.sources : [];
+}
+
+function getBatchSourcePackQuestions(request: unknown): unknown[] {
+  const sourcePack = getBatchSourcePack(request);
+  return Array.isArray(sourcePack.questions) ? sourcePack.questions : [];
+}
+
+function getBatchQuestionSourceIndexes(request: unknown, questionId: string): number[] {
+  const questionPack = getBatchSourcePackQuestions(request)
+    .find((packedQuestion) => isRecord(packedQuestion) && packedQuestion.id === questionId);
+  if (!isRecord(questionPack) || !Array.isArray(questionPack.sourceIndexes)) {
+    return [];
+  }
+
+  return questionPack.sourceIndexes.filter((sourceIndex): sourceIndex is number => typeof sourceIndex === "number");
+}
+
+function normalizeBatchFindingCitationsForQuestion(finding: Record<string, unknown>, request: unknown, questionId: string): Record<string, unknown> {
+  if (!Array.isArray(finding.citations)) {
+    return finding;
+  }
+
+  const allowedSourceIndexes = getBatchQuestionSourceIndexes(request, questionId);
+  const fallbackSourceIndex = allowedSourceIndexes[0];
+  if (fallbackSourceIndex === undefined) {
+    return finding;
+  }
+
+  return {
+    ...finding,
+    citations: finding.citations.map((citation) => {
+      if (!isRecord(citation) || typeof citation.sourceIndex !== "number" || allowedSourceIndexes.includes(citation.sourceIndex)) {
+        return citation;
+      }
+
+      return {
+        ...citation,
+        sourceIndex: fallbackSourceIndex
+      };
+    })
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -265,7 +338,7 @@ function mockFindingWithSupportedCitations(finding: unknown): void {
       return claudeJson({
         results: getBatchQuestionIds(request).map((questionId) => ({
           questionId,
-          ...findingRecord
+          ...normalizeBatchFindingCitationsForQuestion(findingRecord, request, questionId)
         }))
       });
     }
@@ -335,8 +408,14 @@ function buildRunRecord(overrides: Record<string, unknown> = {}): Record<string,
         rationale: "The clause names New York.",
         confidence: 0.94,
         modelJson: {
+          citationSupportMode: "deterministic_verified",
           finding: {
             confidence: 0.94
+          },
+          citationSupport: {
+            mode: "deterministic_verified",
+            supported: true,
+            unsupportedReason: null
           }
         },
         citationQuoteVerified: true,
@@ -695,6 +774,7 @@ type PrismaMocks = {
     };
     documentChunk: {
       count: jest.Mock;
+      findMany: jest.Mock;
     };
     checklistQuestion: {
       findMany: jest.Mock;
@@ -744,6 +824,9 @@ type PrismaMocks = {
       findMany: jest.Mock;
       upsert: jest.Mock;
       update: jest.Mock;
+    };
+    workflowPhaseTiming: {
+      upsert: jest.Mock;
     };
   };
 };
@@ -869,7 +952,8 @@ function mockPrisma(overrides: Partial<PrismaMocks["prisma"]> = {}): PrismaMocks
       })
     },
     documentChunk: {
-      count: jest.fn().mockResolvedValue(1)
+      count: jest.fn().mockResolvedValue(1),
+      findMany: jest.fn().mockResolvedValue([chunk])
     },
     checklistQuestion: {
       findMany: jest.fn().mockResolvedValue([question])
@@ -922,6 +1006,9 @@ function mockPrisma(overrides: Partial<PrismaMocks["prisma"]> = {}): PrismaMocks
       findMany: jest.fn().mockResolvedValue([]),
       upsert: tx.workflowTraceEvent.upsert,
       update: tx.workflowTraceEvent.update
+    },
+    workflowPhaseTiming: {
+      upsert: jest.fn().mockResolvedValue({})
     }
   };
   const prisma = {
@@ -978,6 +1065,10 @@ function mockPrisma(overrides: Partial<PrismaMocks["prisma"]> = {}): PrismaMocks
     workflowTraceEvent: {
       ...defaultPrisma.workflowTraceEvent,
       ...(overrides.workflowTraceEvent ?? {})
+    },
+    workflowPhaseTiming: {
+      ...defaultPrisma.workflowPhaseTiming,
+      ...(overrides.workflowPhaseTiming ?? {})
     }
   };
   prisma.$transaction.mockImplementation(async (callback: (transaction: typeof tx) => Promise<unknown>) =>
@@ -1035,6 +1126,7 @@ describe("checklist service", () => {
     documentCount: number;
     completedDocumentIds?: ReadonlySet<string>;
     queuedDocumentIds?: ReadonlySet<string>;
+    startingDocumentIds?: ReadonlySet<string>;
     failingDocumentIds?: ReadonlySet<string>;
     documentStartDelayMs?: number;
   }): {
@@ -1047,19 +1139,20 @@ describe("checklist service", () => {
       const documentId = `doc_${index + 1}`;
       const completed = input.completedDocumentIds?.has(documentId) ?? false;
       const queued = input.queuedDocumentIds?.has(documentId) ?? false;
+      const starting = input.startingDocumentIds?.has(documentId) ?? false;
 
       return buildProjectRunDocumentRecord({
         id: `project_run_document_${index + 1}`,
         documentId,
         projectDocumentId: `membership_${index + 1}`,
         documentRunId: completed ? `run_${documentId}` : null,
-        status: completed ? "COMPLETED" : queued ? "QUEUED" : "RUNNING_CHECKLIST",
+        status: completed ? "COMPLETED" : queued ? "QUEUED" : starting ? "STARTING_CHECKLIST" : "RUNNING_CHECKLIST",
         completedQuestions: completed ? 1 : 0,
         verifiedFindingCount: completed ? 1 : 0,
         missingEvidenceCount: 0,
         citationSupportRate: completed ? 1 : null,
         averageConfidence: completed ? 0.94 : null,
-        startedAt: completed || !queued ? new Date("2026-06-29T12:00:00.000Z") : null,
+        startedAt: completed || (!queued && !starting) ? new Date("2026-06-29T12:00:00.000Z") : null,
         completedAt: completed ? new Date("2026-06-29T12:02:00.000Z") : null
       });
     });
@@ -1079,9 +1172,10 @@ describe("checklist service", () => {
       const documents = currentProjectDocuments();
       const completedDocuments = documents.filter((document) => document.status === "COMPLETED").length;
       const failedDocuments = documents.filter((document) => document.status === "FAILED").length;
+      const hasPendingDocuments = documents.some((document) => document.status !== "COMPLETED" && document.status !== "FAILED");
 
       return buildProjectRunRecord({
-        status: failedDocuments > 0 ? "FAILED" : "COMPLETED",
+        status: hasPendingDocuments ? "RUNNING" : failedDocuments > 0 ? "FAILED" : "COMPLETED",
         failureReason: failedDocuments > 0
           ? `${failedDocuments} project checklist member document${failedDocuments === 1 ? "" : "s"} failed.`
           : null,
@@ -1426,6 +1520,196 @@ describe("checklist service", () => {
     expect(firstStartingWriteOrder).toBeLessThan(firstEnqueueOrder);
   });
 
+  it("does not fail the scheduler when project run finalization already released its lock", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: 3,
+      completedDocumentIds: new Set(["doc_1"]),
+      queuedDocumentIds: new Set(["doc_2", "doc_3"])
+    });
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+    const projectChecklistRunFindFirst = execution.prisma.projectChecklistRun.findFirst.getMockImplementation();
+    let projectRunFinalized = false;
+
+    execution.prisma.projectChecklistRun.updateMany.mockReset();
+    execution.prisma.projectChecklistRun.updateMany
+      .mockResolvedValueOnce({ count: 1 })
+      .mockResolvedValueOnce({ count: 1 })
+      .mockImplementationOnce(async () => {
+        projectRunFinalized = true;
+        return { count: 0 };
+      });
+    execution.prisma.projectChecklistRun.findFirst.mockImplementation(async (args?: {
+      where?: Record<string, unknown>;
+      select?: Record<string, unknown>;
+    }) => {
+      if (args?.select?.id === true && args.where?.lockToken === null) {
+        return { id: "project_run_123" };
+      }
+
+      if (projectRunFinalized && args?.select?.lockToken !== true) {
+        return buildProjectRunRecord({
+          status: "COMPLETED",
+          completedDocuments: 3,
+          completedQuestions: 3,
+          verifiedFindingCount: 3,
+          citationSupportRate: 1,
+          averageConfidence: 0.94,
+          completedAt: new Date("2026-06-29T12:03:00.000Z"),
+          documents: execution.projectDocuments()
+        });
+      }
+
+      return projectChecklistRunFindFirst?.(args) ?? null;
+    });
+
+    await expect(runProjectChecklist({
+      runId: "project_run_123",
+      userId: "user_123",
+      enqueueDocumentRun
+    })).resolves.toMatchObject({
+      id: "project_run_123",
+      status: "COMPLETED"
+    });
+
+    expect(execution.prisma.projectChecklistRun.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: "project_run_123",
+        lockToken: null,
+        status: {
+          in: ["COMPLETED", "FAILED"]
+        }
+      }),
+      select: {
+        id: true
+      }
+    }));
+  });
+
+  it("only schedules queued project documents up to the available active document budget", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: 5,
+      completedDocumentIds: new Set(["doc_1"]),
+      queuedDocumentIds: new Set(["doc_4", "doc_5"])
+    });
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+
+    await expect(runProjectChecklist({
+      runId: "project_run_123",
+      userId: "user_123",
+      enqueueDocumentRun
+    })).resolves.toMatchObject({
+      id: "project_run_123",
+      status: "RUNNING"
+    });
+
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(1);
+    expect(enqueueDocumentRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_4",
+      documentId: "doc_4",
+      userId: "user_123"
+    });
+    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
+      projectRunDocumentId: "project_run_document_5"
+    }));
+    expect(execution.projectDocuments()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "project_run_document_2",
+        status: "RUNNING_CHECKLIST"
+      }),
+      expect.objectContaining({
+        id: "project_run_document_3",
+        status: "RUNNING_CHECKLIST"
+      }),
+      expect.objectContaining({
+        id: "project_run_document_4",
+        status: "STARTING_CHECKLIST"
+      }),
+      expect.objectContaining({
+        id: "project_run_document_5",
+        status: "QUEUED"
+      })
+    ]));
+  });
+
+  it("re-enqueues starting project documents even when no project slots are free", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: PROJECT_CHECKLIST_DOCUMENT_CONCURRENCY + 1,
+      startingDocumentIds: new Set(["doc_1", "doc_2", "doc_3"]),
+      queuedDocumentIds: new Set(["doc_4"])
+    });
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+
+    await expect(runProjectChecklist({
+      runId: "project_run_123",
+      userId: "user_123",
+      enqueueDocumentRun
+    })).resolves.toMatchObject({
+      id: "project_run_123",
+      status: "RUNNING"
+    });
+
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(PROJECT_CHECKLIST_DOCUMENT_CONCURRENCY);
+    for (const documentIndex of [1, 2, 3]) {
+      expect(enqueueDocumentRun).toHaveBeenCalledWith({
+        projectId: "project_123",
+        runId: "project_run_123",
+        projectRunDocumentId: `project_run_document_${documentIndex}`,
+        documentId: `doc_${documentIndex}`,
+        userId: "user_123"
+      });
+    }
+    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
+      projectRunDocumentId: "project_run_document_4"
+    }));
+    expect(execution.projectDocuments()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "project_run_document_4",
+        status: "QUEUED"
+      })
+    ]));
+  });
+
+  it("caps starting document re-enqueues when persisted active rows exceed the project budget", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: 6,
+      startingDocumentIds: new Set(["doc_3", "doc_4", "doc_5"]),
+      queuedDocumentIds: new Set(["doc_6"])
+    });
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+
+    await expect(runProjectChecklist({
+      runId: "project_run_123",
+      userId: "user_123",
+      enqueueDocumentRun
+    })).resolves.toMatchObject({
+      id: "project_run_123",
+      status: "RUNNING"
+    });
+
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(1);
+    expect(enqueueDocumentRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_3",
+      documentId: "doc_3",
+      userId: "user_123"
+    });
+    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
+      projectRunDocumentId: "project_run_document_4"
+    }));
+    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
+      projectRunDocumentId: "project_run_document_6"
+    }));
+    expect(execution.projectDocuments()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "project_run_document_6",
+        status: "QUEUED"
+      })
+    ]));
+  });
+
   it("processes only the targeted project checklist document event", async () => {
     const execution = mockProjectChecklistDocumentExecution({
       documentCount: 2,
@@ -1467,6 +1751,104 @@ describe("checklist service", () => {
         status: "COMPLETED"
       })
     ]));
+  });
+
+  it("re-drives the project scheduler after a document worker frees a project slot", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: 2,
+      queuedDocumentIds: new Set(["doc_1", "doc_2"])
+    });
+    const enqueueProjectRun = jest.fn().mockResolvedValue(undefined);
+
+    await expect(runProjectChecklistDocument({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_1",
+      documentId: "doc_1",
+      userId: "user_123",
+      enqueueProjectRun
+    })).resolves.toMatchObject({
+      id: "project_run_document_1",
+      documentId: "doc_1",
+      status: "COMPLETED"
+    });
+
+    expect(enqueueProjectRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      userId: "user_123"
+    });
+    expect(execution.projectDocuments()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "project_run_document_2",
+        status: "QUEUED"
+      })
+    ]));
+  });
+
+  it("defers a project checklist document instead of failing when indexing readiness races the worker", async () => {
+    const execution = mockProjectChecklistDocumentExecution({
+      documentCount: 1,
+      queuedDocumentIds: new Set(["doc_1"])
+    });
+    const enqueueProjectRun = jest.fn().mockResolvedValue(undefined);
+    getDocumentEmbeddingIndexingProgressMock.mockResolvedValueOnce({
+      totalChunkCount: 127,
+      unembeddedChunkCount: 1,
+      indexedChunkCount: 126
+    });
+
+    await expect(runProjectChecklistDocument({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_1",
+      documentId: "doc_1",
+      userId: "user_123",
+      enqueueProjectRun
+    })).resolves.toMatchObject({
+      id: "project_run_document_1",
+      documentId: "doc_1",
+      documentRunId: null,
+      status: "QUEUED",
+      failureReason: null,
+      completedQuestions: 0
+    });
+
+    expect(execution.prisma.checklistRun.create).not.toHaveBeenCalled();
+    expect(execution.prisma.projectChecklistRunDocument.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: "project_run_document_1",
+        projectRunId: "project_run_123"
+      }),
+      data: expect.objectContaining({
+        documentRunId: null,
+        status: "QUEUED",
+        failureReason: null,
+        completedQuestions: 0,
+        verifiedFindingCount: 0,
+        missingEvidenceCount: 0,
+        citationSupportRate: null,
+        averageConfidence: null,
+        startedAt: null,
+        completedAt: null,
+        failedAt: null
+      })
+    }));
+    expect(execution.prisma.projectChecklistRunDocument.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "FAILED"
+      })
+    }));
+    expect(execution.prisma.projectChecklistRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "FAILED"
+      })
+    }));
+    expect(enqueueProjectRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      userId: "user_123"
+    });
   });
 
   it("keeps project document work retryable when the underlying checklist run is locked", async () => {
@@ -1731,6 +2113,53 @@ describe("checklist service", () => {
     expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
     expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
     expect(mockMessagesCreate).not.toHaveBeenCalled();
+  });
+
+  it("reuses the raced active checklist run when duplicate document events hit the active-run key", async () => {
+    let activeRunLookupCount = 0;
+    const checklistRunFindFirst = jest.fn(async (args?: { where?: Record<string, unknown> }) => {
+      if (getRecordString(args?.where, "activeRunKey")) {
+        activeRunLookupCount += 1;
+        return activeRunLookupCount === 1 ? null : { id: "run_raced" };
+      }
+
+      return buildRunRecord({
+        id: "run_raced"
+      });
+    });
+    const { prisma } = mockPrisma({
+      checklistRun: {
+        create: jest.fn().mockRejectedValue({ code: "P2002" }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({}),
+        findFirst: checklistRunFindFirst
+      }
+    });
+
+    await expect(startDocumentChecklistRun({ documentId: "doc_123", userId: "user_123" })).resolves.toMatchObject({
+      reused: true,
+      run: {
+        id: "run_raced"
+      }
+    });
+
+    expect(prisma.checklistRun.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        activeRunKey: "checklist:user_123:doc_123:template_123"
+      })
+    }));
+    expect(checklistRunFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        activeRunKey: "checklist:user_123:doc_123:template_123",
+        userId: "user_123"
+      })
+    }));
+    expect(checklistRunFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: "run_raced",
+        userId: "user_123"
+      })
+    }));
   });
 
   it("starts a project checklist run for an owned project using project document memberships", async () => {
@@ -2062,6 +2491,28 @@ describe("checklist service", () => {
       status: 409
     });
     expect(tx.projectChecklistRun.create).not.toHaveBeenCalled();
+  });
+
+  it("blocks project checklist start until every member document is checklist ready", async () => {
+    const { tx } = mockPrisma();
+    getDocumentEmbeddingIndexingProgressMock.mockResolvedValueOnce({
+      totalChunkCount: 129,
+      unembeddedChunkCount: 1,
+      indexedChunkCount: 128
+    });
+
+    await expect(startProjectChecklistRun({ projectId: "project_123", userId: "user_123" })).rejects.toMatchObject({
+      code: "CONFLICT",
+      status: 409,
+      message: "Project checklist is available after all project documents finish extraction and indexing."
+    });
+
+    expect(getOwnedDocumentMock).toHaveBeenCalledWith("doc_123", "user_123");
+    expect(tx.checklistTemplate.upsert).not.toHaveBeenCalled();
+    expect(tx.projectChecklistRun.create).not.toHaveBeenCalled();
+    expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
+    expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
+    expect(mockMessagesCreate).not.toHaveBeenCalled();
   });
 
   it("lists project checklist runs scoped to the owned project", async () => {
@@ -4032,6 +4483,37 @@ describe("checklist service", () => {
         missingEvidenceCount: 0
       })
     }));
+    const providerLatencyRows = (prisma.workflowPhaseTiming.upsert as jest.Mock).mock.calls
+      .map((call) => call[0])
+      .filter((call) => call?.create?.phaseName === "provider_latency");
+    expect(providerLatencyRows.length).toBeGreaterThan(0);
+    expect(providerLatencyRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          status: "COMPLETED",
+          completedAt: expect.any(Date),
+          failedAt: null,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          inputCount: undefined,
+          outputCount: undefined,
+          estimatedCostUsd: undefined
+        }),
+        create: expect.objectContaining({
+          phaseType: "CHECKLIST_RUN",
+          phaseName: "provider_latency",
+          status: "COMPLETED",
+          completedAt: expect.any(Date),
+          failedAt: null,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          inputCount: undefined,
+          outputCount: undefined,
+          estimatedCostUsd: undefined
+        })
+      })
+    ]));
+    expect(JSON.stringify(providerLatencyRows)).not.toContain("This Agreement shall be governed by New York law.");
     expect(recordAuditEventMock).toHaveBeenCalledWith(expect.objectContaining({
       action: "CHECKLIST_RUN_STARTED"
     }));
@@ -4125,16 +4607,24 @@ describe("checklist service", () => {
     });
 
     expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
-    expect(findRelevantDocumentChunksForQueriesMock).toHaveBeenCalledTimes(1);
-    expect(findRelevantDocumentChunksForQueriesMock).toHaveBeenCalledWith(expect.objectContaining({
-      searchConcurrencyLimit: CHECKLIST_QUESTION_CONCURRENCY,
-      queries: expect.arrayContaining(
-        questions.map((checklistQuestion) => expect.objectContaining({
-          query: buildChecklistQuestionQuery(checklistQuestion)
-        }))
-      )
-    }));
+    expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
     expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(findingBatchRequest).toBeDefined();
+    expect(getBatchSourcePackSources(findingBatchRequest)).toHaveLength(1);
+    expect(getBatchSourcePackSources(findingBatchRequest)[0]).toEqual(expect.objectContaining({
+      chunkId: "chunk_1",
+      pageNumber: 4,
+      section: "Governing Law",
+      position: 12
+    }));
+    expect(getBatchSourcePackQuestions(findingBatchRequest)).toEqual(questions.map((checklistQuestion) => expect.objectContaining({
+      id: checklistQuestion.id,
+      sourceIndexes: [1]
+    })));
+    expect(JSON.stringify(getBatchSourcePack(findingBatchRequest)).match(/This Agreement shall be governed by New York law\./g)).toHaveLength(1);
     expect(maxActiveModelCount).toBeLessThanOrEqual(CHECKLIST_QUESTION_CONCURRENCY);
     expect(tx.checklistFinding.create).toHaveBeenCalledTimes(questions.length);
     expect(tx.checklistRun.updateMany).not.toHaveBeenCalled();
@@ -4214,6 +4704,354 @@ describe("checklist service", () => {
     expectProviderCompatibleStructuredOutputSchema(citationSupportBatchRequest);
   });
 
+  it("uses full owned document context and maps later source citations to the correct chunk metadata", async () => {
+    const fullContextChunks = [
+      {
+        id: "chunk_intro",
+        documentId: "doc_123",
+        content: "Introductory contract background.",
+        pageNumber: 1,
+        section: "Introduction",
+        position: 1
+      },
+      {
+        id: "chunk_law",
+        documentId: "doc_123",
+        content: "This Agreement shall be governed by New York law.",
+        pageNumber: 4,
+        section: "Governing Law",
+        position: 12
+      }
+    ];
+    const { tx, prisma } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(fullContextChunks)
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    mockFindingWithSupportedCitations({
+      answer: "New York law applies.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 2,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
+    expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
+    expect(prisma.documentChunk.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        documentId: "doc_123",
+        document: {
+          userId: "user_123"
+        }
+      },
+      orderBy: [
+        { position: "asc" },
+        { id: "asc" }
+      ]
+    }));
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(getBatchSourcePackSources(findingBatchRequest)).toEqual([
+      expect.objectContaining({
+        chunkId: "chunk_intro",
+        pageNumber: 1,
+        section: "Introduction",
+        position: 1
+      }),
+      expect.objectContaining({
+        chunkId: "chunk_law",
+        pageNumber: 4,
+        section: "Governing Law",
+        position: 12
+      })
+    ]);
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        citationQuoteVerified: true,
+        citations: {
+          create: [
+            expect.objectContaining({
+              chunkId: "chunk_law",
+              pageNumber: 4,
+              section: "Governing Law",
+              chunkPosition: 12,
+              relevanceScore: 1
+            })
+          ]
+        }
+      })
+    }));
+    expect(prisma.workflowPhaseTiming.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({
+        phaseName: "context_selection",
+        inputCount: 2,
+        outputCount: 2,
+        retrievedChunkCount: 2,
+        questionCount: 1
+      }),
+      update: expect.objectContaining({
+        inputCount: 2,
+        outputCount: 2,
+        retrievedChunkCount: 2,
+        questionCount: 1
+      })
+    }));
+  });
+
+  it("shares one ordered owned-document source set across full-context batch questions", async () => {
+    const questions = [
+      question,
+      {
+        ...question,
+        id: "question_2",
+        key: "cross_default",
+        label: "Cross-Default",
+        prompt: "Identify cross-default terms.",
+        position: 2
+      }
+    ];
+    const fullContextChunks = [
+      {
+        id: "chunk_intro",
+        documentId: "doc_123",
+        content: "Introductory contract background.",
+        pageNumber: 1,
+        section: "Introduction",
+        position: 1
+      },
+      {
+        id: "chunk_law",
+        documentId: "doc_123",
+        content: "This Agreement shall be governed by New York law.",
+        pageNumber: 4,
+        section: "Governing Law",
+        position: 12
+      }
+    ];
+    mockPrisma({
+      checklistQuestion: {
+        findMany: jest.fn().mockResolvedValue(questions)
+      },
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(fullContextChunks)
+      },
+      checklistRun: {
+        create: jest.fn().mockResolvedValue({ id: "run_123" }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(buildRunRecord({
+          totalQuestions: 2,
+          completedQuestions: 2,
+          verifiedFindingCount: 2
+        }))
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    mockFindingWithSupportedCitations({
+      answer: "The document includes New York governing law.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 2,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
+    expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(findingBatchRequest).toBeDefined();
+    expect(getBatchSourcePackSources(findingBatchRequest)).toEqual([
+      expect.objectContaining({
+        sourceIndex: 1,
+        chunkId: "chunk_intro",
+        position: 1
+      }),
+      expect.objectContaining({
+        sourceIndex: 2,
+        chunkId: "chunk_law",
+        position: 12
+      })
+    ]);
+    expect(getBatchSourcePackQuestions(findingBatchRequest)).toEqual(questions.map((checklistQuestion) => expect.objectContaining({
+      id: checklistQuestion.id,
+      sourceIndexes: [1, 2]
+    })));
+    expect(JSON.stringify(getBatchSourcePack(findingBatchRequest)).match(/This Agreement shall be governed by New York law\./g)).toHaveLength(1);
+  });
+
+  it("persists missing evidence when the owned ordered chunk set is empty", async () => {
+    const { tx } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue([])
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+
+    await runDocumentChecklist({ runId: "run_123", userId: "user_123" });
+
+    expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
+    expect(findRelevantDocumentChunksForQueriesMock).not.toHaveBeenCalled();
+    expect(mockMessagesCreate).not.toHaveBeenCalled();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "NEEDS_REVIEW",
+        evidenceMissing: true,
+        qualityIssues: ["NO_RETRIEVED_CHUNKS"],
+        citations: {
+          create: []
+        }
+      })
+    }));
+  });
+
+  it("keeps automated checklist batch prompts compact when retrieval has a strong match", async () => {
+    const chunks = Array.from({ length: 6 }, (_, index) => ({
+      id: `chunk_${index + 1}`,
+      documentId: "doc_123",
+      content: index === 0
+        ? "This Agreement shall be governed by New York law."
+        : `Additional governing law background paragraph ${index + 1}.`,
+      pageNumber: index + 1,
+      section: `Section ${index + 1}`,
+      position: index + 1,
+      similarity: index === 0 ? 0.93 : 0.7 - (index * 0.01)
+    }));
+    mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    findRelevantDocumentChunksForQueriesMock.mockResolvedValue([chunks]);
+    mockFindingWithSupportedCitations({
+      answer: "New York law applies.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    expect(findRelevantDocumentChunksForQueriesMock).toHaveBeenCalledWith(expect.objectContaining({
+      queries: [
+        expect.objectContaining({
+          limit: 6,
+          query: buildChecklistQuestionQuery(question)
+        })
+      ]
+    }));
+
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(findingBatchRequest).toBeDefined();
+    expect(findingBatchRequest).toEqual(expect.objectContaining({
+      max_tokens: 900
+    }));
+
+    const questions = getBatchSourcePackQuestions(findingBatchRequest);
+    const sources = getBatchSourcePackSources(findingBatchRequest);
+    expect(questions[0]).toEqual({
+      id: "question_1",
+      label: "Governing Law",
+      prompt: "Identify governing law.",
+      riskGuidance: "Flag missing or unclear governing law.",
+      sourceIndexes: [1, 2]
+    });
+
+    expect(sources).toHaveLength(2);
+    expect(sources[0]).toEqual(expect.objectContaining({
+      sourceIndex: 1,
+      chunkId: "chunk_1",
+      position: 1,
+      content: "This Agreement shall be governed by New York law."
+    }));
+    expect(JSON.stringify(getBatchSourcePack(findingBatchRequest))).not.toContain("Additional governing law background paragraph 3.");
+  });
+
+  it("keeps full batch context when retrieval does not have a strong top match", async () => {
+    const chunks = Array.from({ length: 6 }, (_, index) => ({
+      id: `chunk_${index + 1}`,
+      documentId: "doc_123",
+      content: index === 5
+        ? "Late-ranked evidence says this Agreement shall be governed by New York law."
+        : `Moderate retrieval context paragraph ${index + 1}.`,
+      pageNumber: index + 1,
+      section: `Section ${index + 1}`,
+      position: index + 1,
+      similarity: 0.82 - (index * 0.01)
+    }));
+    mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    findRelevantDocumentChunksForQueriesMock.mockResolvedValue([chunks]);
+    mockFindingWithSupportedCitations({
+      answer: "New York law applies.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.9,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 6,
+          quotedText: "this Agreement shall be governed by New York law"
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(findingBatchRequest).toBeDefined();
+
+    const questions = getBatchSourcePackQuestions(findingBatchRequest);
+    const sources = getBatchSourcePackSources(findingBatchRequest);
+    expect(questions[0]).toEqual(expect.objectContaining({
+      id: "question_1",
+      sourceIndexes: [1, 2, 3, 4, 5, 6]
+    }));
+    expect(sources).toHaveLength(6);
+    expect(sources[5]).toEqual(expect.objectContaining({
+      sourceIndex: 6,
+      content: "Late-ranked evidence says this Agreement shall be governed by New York law."
+    }));
+  });
+
   it("runs the phase 1 contract fixture through the checklist service and persists cited findings", async () => {
     const fixture = parseChecklistFixture(phase1ContractChecklistFixture);
     const fixtureQuestions = buildFixtureQuestions(fixture.expectedFindings);
@@ -4250,6 +5088,9 @@ describe("checklist service", () => {
       }))
     });
     const { tx, prisma } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      },
       checklistQuestion: {
         findMany: jest.fn().mockResolvedValue(fixtureQuestions)
       },
@@ -4317,7 +5158,7 @@ describe("checklist service", () => {
               confidence: 0.92,
               rationale: `Fixture rationale for ${finding.questionKey}.`,
               citations: finding.citations.map((citation) => ({
-                sourceIndex: 1,
+                sourceIndex: getBatchQuestionSourceIndexes(request, questionId)[0] ?? 1,
                 quotedText: citation.quotedText
               }))
             };
@@ -4524,6 +5365,9 @@ describe("checklist service", () => {
         citationQuoteVerified: false,
         evidenceMissing: true,
         qualityIssues: ["MISSING_VERIFIED_CITATION"],
+        modelJson: expect.objectContaining({
+          citationSupportMode: "failed"
+        }),
         citations: {
           create: []
         }
@@ -4534,6 +5378,240 @@ describe("checklist service", () => {
         status: "COMPLETED",
         verifiedFindingCount: 0,
         missingEvidenceCount: 1
+      })
+    }));
+  });
+
+  it("persists deterministic verified findings without running model citation support", async () => {
+    const { tx } = mockPrisma();
+    mockFindingWithSupportedCitations({
+      answer: "New York law applies.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeUndefined();
+    expect(requests.find(isCitationSupportRequest)).toBeUndefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "FOUND",
+        riskLevel: "NONE",
+        citationQuoteVerified: true,
+        evidenceMissing: false,
+        modelJson: expect.objectContaining({
+          citationSupportMode: "deterministic_verified",
+          citationSupport: {
+            mode: "deterministic_verified",
+            supported: true,
+            unsupportedReason: null
+          }
+        })
+      })
+    }));
+  });
+
+  it("persists full supporting paragraph citations without clamping verified evidence", async () => {
+    const fullParagraph = [
+      "THIS LETTER AGREEMENT SHALL BE INTERPRETED AND ENFORCED IN CONFORMITY WITH THE LAW OF THE STATE OF TEXAS,",
+      "WITHOUT REGARD TO ANY CONFLICTS OF LAW PROVISION THEREOF THAT WOULD RESULT IN THE APPLICATION OF THE LAWS OF ANY OTHER JURISDICTION.",
+      "VENUE OF ANY LEGAL ACTION ARISING FROM OR RELATING TO THIS LETTER AGREEMENT SHALL BE IN MIDLAND COUNTY, TEXAS.",
+      "FOR THE AVOIDANCE OF DOUBT, THE PROVISIONS OF SECTION 11 OF THE EMPLOYMENT AGREEMENT SHALL APPLY TO THIS LETTER AGREEMENT IN ALL RESPECTS."
+    ].join(" ");
+    const { tx } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            ...chunk,
+            content: fullParagraph
+          }
+        ])
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    mockFindingWithSupportedCitations({
+      answer: "Texas law applies and Section 11 of the Employment Agreement applies to this Letter Agreement.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: fullParagraph
+        }
+      ]
+    });
+
+    expect(fullParagraph.length).toBeGreaterThan(320);
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeUndefined();
+    expect(requests.find(isCitationSupportRequest)).toBeUndefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        citationQuoteVerified: true,
+        evidenceMissing: false,
+        citations: {
+          create: [
+            expect.objectContaining({
+              quotedText: fullParagraph,
+              verified: true
+            })
+          ]
+        }
+      })
+    }));
+  });
+
+  it("runs model citation support for high-risk findings even when the quote is exact", async () => {
+    const { tx } = mockPrisma();
+    mockFindingWithSupportedCitations({
+      answer: "The change of control threshold is high-risk.",
+      status: "AT_RISK",
+      riskLevel: "HIGH",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeDefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "AT_RISK",
+        riskLevel: "HIGH",
+        citationQuoteVerified: true,
+        modelJson: expect.objectContaining({
+          citationSupportMode: "model_verified",
+          citationSupport: {
+            mode: "model_verified",
+            supported: true,
+            unsupportedReason: null
+          }
+        })
+      })
+    }));
+  });
+
+  it("runs model citation support when the answer has claims beyond the quote even without rationale", async () => {
+    const { tx } = mockPrisma();
+    mockMessagesCreate.mockImplementation(async (request: unknown) => {
+      const finding = {
+        answer: "New York law applies and the contract contains no termination rights.",
+        status: "FOUND",
+        riskLevel: "NONE",
+        confidence: 0.94,
+        rationale: null,
+        citations: [
+          {
+            sourceIndex: 1,
+            quotedText: "This Agreement shall be governed by New York law."
+          }
+        ]
+      };
+
+      if (isCitationSupportBatchRequest(request)) {
+        return claudeJson({
+          results: getBatchQuestionIds(request).map((questionId) => ({
+            questionId,
+            supported: false,
+            unsupportedReason: "The cited governing-law clause does not support the termination-rights conclusion."
+          }))
+        });
+      }
+
+      if (isBatchFindingRequest(request)) {
+        return claudeJson({
+          results: [
+            {
+              questionId: "question_1",
+              ...finding
+            }
+          ]
+        });
+      }
+
+      return claudeJson(finding);
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeDefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "NEEDS_REVIEW",
+        riskLevel: "UNKNOWN",
+        citationQuoteVerified: false,
+        evidenceMissing: true,
+        qualityIssues: ["UNSUPPORTED_BY_CITATIONS"],
+        modelJson: expect.objectContaining({
+          citationSupportMode: "failed"
+        })
+      })
+    }));
+  });
+
+  it("strict citation support mode preserves model audit behavior for deterministic-safe findings", async () => {
+    const { tx } = mockPrisma();
+    mockFindingWithSupportedCitations({
+      answer: "New York law applies.",
+      status: "FOUND",
+      riskLevel: "NONE",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({
+      runId: "run_123",
+      userId: "user_123",
+      strictCitationSupportModel: true
+    })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeDefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        citationQuoteVerified: true,
+        evidenceMissing: false,
+        modelJson: expect.objectContaining({
+          citationSupportMode: "model_verified"
+        })
       })
     }));
   });
@@ -4618,15 +5696,17 @@ describe("checklist service", () => {
         citationQuoteVerified: false,
         evidenceMissing: true,
         qualityIssues: ["UNSUPPORTED_BY_CITATIONS"],
-        modelJson: {
+        modelJson: expect.objectContaining({
+          citationSupportMode: "failed",
           finding: expect.objectContaining({
             answer: "New York law applies and the contract contains no termination rights."
           }),
-          citationSupport: {
+          citationSupport: expect.objectContaining({
+            mode: "failed",
             supported: false,
             unsupportedReason: "The cited governing-law clause does not support the termination-rights conclusion."
-          }
-        },
+          })
+        }),
         citations: {
           create: [
             expect.objectContaining({
@@ -4649,7 +5729,11 @@ describe("checklist service", () => {
   });
 
   it("persists a missing evidence finding when retrieval returns no chunks", async () => {
-    const { tx } = mockPrisma();
+    const { tx } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      }
+    } as Partial<PrismaMocks["prisma"]>);
     findRelevantDocumentChunksForQueriesMock.mockResolvedValue([[]]);
 
     await runDocumentChecklist({ runId: "run_123", userId: "user_123" });
@@ -4765,6 +5849,89 @@ describe("checklist service", () => {
     expect(recordAuditEventMock).toHaveBeenCalledWith(expect.objectContaining({
       action: "CHECKLIST_RUN_COMPLETED"
     }));
+    const providerLatencyRows = (prisma.workflowPhaseTiming.upsert as jest.Mock).mock.calls
+      .map((call) => call[0])
+      .filter((call) => call?.create?.phaseName === "provider_latency");
+    expect(providerLatencyRows.length).toBeGreaterThan(0);
+    expect(providerLatencyRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          status: "FAILED",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          errorClass: "ModelProviderRequest",
+          errorCode: "PROVIDER_STATUS_502"
+        }),
+        create: expect.objectContaining({
+          phaseType: "CHECKLIST_RUN",
+          phaseName: "provider_latency",
+          status: "FAILED",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          errorClass: "ModelProviderRequest",
+          errorCode: "PROVIDER_STATUS_502"
+        })
+      })
+    ]));
+    expect(JSON.stringify(providerLatencyRows)).not.toContain("Model provider unavailable");
+    expect(prisma.checklistRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "FAILED"
+      })
+    }));
+  });
+
+  it("does not fan out item-level fallback calls when Anthropic returns provider backpressure", async () => {
+    const questions = [
+      question,
+      {
+        ...question,
+        id: "question_2",
+        key: "assignment",
+        label: "Assignment",
+        position: 2
+      },
+      {
+        ...question,
+        id: "question_3",
+        key: "termination",
+        label: "Termination",
+        position: 3
+      }
+    ];
+    const { tx, prisma } = mockPrisma({
+      checklistQuestion: {
+        findMany: jest.fn().mockResolvedValue(questions)
+      }
+    });
+    mockMessagesCreate.mockRejectedValue(new ModelProviderBackpressureError({
+      provider: "anthropic",
+      operation: "checklist_finding_batch",
+      model: "claude-sonnet-4-6",
+      providerStatus: 429,
+      retryAfterMs: 1_000,
+      retryCount: 3
+    }));
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).rejects.toMatchObject({
+      message: "Model provider is rate-limited. Please retry document processing.",
+      code: "PROCESSING_FAILED",
+      status: 503
+    } satisfies Partial<AppError>);
+    expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
+    expect(tx.checklistFinding.create).not.toHaveBeenCalled();
+    expect(prisma.checklistRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: {
+        lockedAt: null,
+        lockExpiresAt: null,
+        lockToken: null
+      }
+    }));
+    expect(prisma.checklistRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "COMPLETED"
+      })
+    }));
     expect(prisma.checklistRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
         status: "FAILED"
@@ -4785,6 +5952,9 @@ describe("checklist service", () => {
       }
     ];
     const { tx } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      },
       checklistQuestion: {
         findMany: jest.fn().mockResolvedValue(questions)
       },
@@ -4916,6 +6086,9 @@ describe("checklist service", () => {
       checklistQuestion: {
         findMany: jest.fn().mockResolvedValue(questions)
       },
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      },
       checklistRun: {
         create: jest.fn().mockResolvedValue({ id: "run_123" }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -4998,6 +6171,19 @@ describe("checklist service", () => {
               ]
             },
             {
+              answer: "Unkeyed batch answer that must not persist.",
+              status: "FOUND",
+              riskLevel: "NONE",
+              confidence: 0.8,
+              rationale: "This result is invalid because it has no question id.",
+              citations: [
+                {
+                  sourceIndex: 1,
+                  quotedText: "This Agreement shall be governed by New York law."
+                }
+              ]
+            },
+            {
               questionId: "question_2",
               answer: "Batch cross-default answer.",
               status: "FOUND",
@@ -5058,6 +6244,175 @@ describe("checklist service", () => {
         questionId: "unknown_question"
       })
     }));
+    expect(tx.checklistFinding.create).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        answer: "Unkeyed batch answer that must not persist."
+      })
+    }));
+  });
+
+  it("falls back when a batch result cites a shared source not assigned to that question", async () => {
+    const questions = [
+      question,
+      {
+        ...question,
+        id: "question_2",
+        key: "cross_default",
+        label: "Cross-Default",
+        prompt: "Identify cross-default terms.",
+        position: 2
+      }
+    ];
+    const { tx } = mockPrisma({
+      checklistQuestion: {
+        findMany: jest.fn().mockResolvedValue(questions)
+      },
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      },
+      checklistRun: {
+        create: jest.fn().mockResolvedValue({ id: "run_123" }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(buildRunRecord({
+          totalQuestions: 2,
+          completedQuestions: 2,
+          verifiedFindingCount: 2,
+          findings: [
+            {
+              ...(buildRunRecord().findings as Record<string, unknown>[])[0],
+              question: questions[0],
+              answer: "Batch governing-law answer."
+            },
+            {
+              ...(buildRunRecord().findings as Record<string, unknown>[])[0],
+              id: "finding_2",
+              question: questions[1],
+              answer: "Fallback cross-default answer."
+            }
+          ]
+        }))
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+    findRelevantDocumentChunksForQueriesMock.mockImplementation(async (input) =>
+      input.queries.map((query) => query.query === buildChecklistQuestionQuery(questions[0])
+        ? [
+            {
+              ...chunk,
+              id: "chunk_governing_law",
+              content: "This Agreement shall be governed by New York law."
+            }
+          ]
+        : [
+            {
+              ...chunk,
+              id: "chunk_cross_default",
+              content: "Cross-default applies after acceleration of covered debt."
+            }
+          ])
+    );
+    mockMessagesCreate.mockImplementation(async (request: unknown) => {
+      if (isCitationSupportBatchRequest(request)) {
+        return claudeJson({
+          results: getBatchQuestionIds(request).map((questionId) => ({
+            questionId,
+            supported: true,
+            unsupportedReason: null
+          }))
+        });
+      }
+
+      if (isCitationSupportRequest(request)) {
+        return supportedCitationJson();
+      }
+
+      if (isBatchFindingRequest(request)) {
+        return claudeJson({
+          results: [
+            {
+              questionId: "question_1",
+              answer: "Batch governing-law answer.",
+              status: "FOUND",
+              riskLevel: "NONE",
+              confidence: 0.94,
+              rationale: null,
+              citations: [
+                {
+                  sourceIndex: 1,
+                  quotedText: "This Agreement shall be governed by New York law."
+                }
+              ]
+            },
+            {
+              questionId: "question_2",
+              answer: "This must not persist because it cites question 1's source.",
+              status: "FOUND",
+              riskLevel: "NONE",
+              confidence: 0.9,
+              rationale: null,
+              citations: [
+                {
+                  sourceIndex: 1,
+                  quotedText: "This Agreement shall be governed by New York law."
+                }
+              ]
+            }
+          ]
+        });
+      }
+
+      return claudeJson({
+        answer: "Fallback cross-default answer.",
+        status: "FOUND",
+        riskLevel: "NONE",
+        confidence: 0.91,
+        rationale: null,
+        citations: [
+          {
+            sourceIndex: 1,
+            quotedText: "Cross-default applies after acceleration of covered debt."
+          }
+        ]
+      });
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      status: "COMPLETED"
+    });
+
+    const findingBatchRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isBatchFindingRequest);
+    expect(getBatchSourcePackQuestions(findingBatchRequest)).toEqual([
+      expect.objectContaining({
+        id: "question_1",
+        sourceIndexes: [1]
+      }),
+      expect.objectContaining({
+        id: "question_2",
+        sourceIndexes: [2]
+      })
+    ]);
+    expect(tx.checklistFinding.create).toHaveBeenCalledTimes(2);
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        questionId: "question_1",
+        answer: "Batch governing-law answer."
+      })
+    }));
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        questionId: "question_2",
+        answer: "Fallback cross-default answer.",
+        citations: {
+          create: [
+            expect.objectContaining({
+              chunkId: "chunk_cross_default"
+            })
+          ]
+        }
+      })
+    }));
   });
 
   it("skips already persisted checklist findings on retry", async () => {
@@ -5080,6 +6435,9 @@ describe("checklist service", () => {
         { citationQuoteVerified: true, evidenceMissing: false, confidence: 0.9 }
       ]);
     const { tx, prisma } = mockPrisma({
+      documentChunk: {
+        findMany: jest.fn().mockResolvedValue(buildOversizedOwnedDocumentChunks())
+      },
       checklistQuestion: {
         findMany: jest.fn().mockResolvedValue(questions)
       },
@@ -5637,6 +6995,105 @@ describe("checklist service", () => {
     expect(recordAuditEventMock).not.toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({
         cellId: "project_cell_123"
+      })
+    }));
+  });
+
+  it("reenqueues stale active project checklist documents through the document worker queue", async () => {
+    const staleDocument = {
+      ...buildProjectRunDocumentRecord({
+        id: "project_run_document_stale",
+        status: "RUNNING_CHECKLIST",
+        updatedAt: new Date("2026-06-29T11:00:00.000Z")
+      }),
+      projectRun: {
+        status: "RUNNING"
+      }
+    };
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+    const { prisma } = mockPrisma({
+      projectChecklistRunDocument: {
+        findMany: jest.fn().mockResolvedValue([staleDocument]),
+        findFirst: jest.fn().mockResolvedValue(staleDocument),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 })
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+
+    await expect(recoverProjectChecklistRunDocuments({
+      now: new Date("2026-06-29T12:00:00.000Z"),
+      enqueueDocumentRun
+    })).resolves.toEqual({
+      scanned: 1,
+      enqueued: 1,
+      failed: 0,
+      deferred: 0
+    });
+
+    expect(prisma.projectChecklistRunDocument.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        status: {
+          in: ["STARTING_CHECKLIST", "RUNNING_CHECKLIST", "CHECKLIST_COMPLETED", "MATRIX_PERSISTING"]
+        },
+        updatedAt: {
+          lt: new Date("2026-06-29T11:30:00.000Z")
+        }
+      }),
+      take: 10
+    }));
+    expect(enqueueDocumentRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_stale",
+      documentId: "doc_123",
+      userId: "user_123"
+    });
+    expect(prisma.projectChecklistRunDocument.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("fails stale active project checklist documents whose parent run is already terminal", async () => {
+    const staleDocument = {
+      ...buildProjectRunDocumentRecord({
+        id: "project_run_document_terminal",
+        status: "MATRIX_PERSISTING",
+        updatedAt: new Date("2026-06-29T11:00:00.000Z")
+      }),
+      projectRun: {
+        status: "FAILED"
+      }
+    };
+    const enqueueDocumentRun = jest.fn().mockResolvedValue(undefined);
+    const { prisma } = mockPrisma({
+      projectChecklistRunDocument: {
+        findMany: jest.fn().mockResolvedValue([staleDocument]),
+        findFirst: jest.fn().mockResolvedValue(staleDocument),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 })
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+
+    await expect(recoverProjectChecklistRunDocuments({
+      now: new Date("2026-06-29T12:00:00.000Z"),
+      enqueueDocumentRun
+    })).resolves.toEqual({
+      scanned: 1,
+      enqueued: 0,
+      failed: 1,
+      deferred: 0
+    });
+
+    expect(enqueueDocumentRun).not.toHaveBeenCalled();
+    expect(prisma.projectChecklistRunDocument.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: "project_run_document_terminal",
+        userId: "user_123",
+        projectRunId: "project_run_123",
+        status: {
+          in: ["STARTING_CHECKLIST", "RUNNING_CHECKLIST", "CHECKLIST_COMPLETED", "MATRIX_PERSISTING"]
+        }
+      }),
+      data: expect.objectContaining({
+        status: "FAILED",
+        failureReason: "Project checklist run ended before the document worker completed.",
+        failedAt: new Date("2026-06-29T12:00:00.000Z")
       })
     }));
   });

@@ -69,7 +69,7 @@ type TimingRunRecord<TStatus extends string = ChecklistRunStatus> = {
   failedAt: Date | null;
 };
 
-const RUN_TIMING_SELECT = {
+const BASE_RUN_TIMING_SELECT = {
   id: true,
   phaseType: true,
   phaseName: true,
@@ -90,6 +90,27 @@ const RUN_TIMING_SELECT = {
   errorClass: true,
   errorCode: true
 } as const satisfies Prisma.WorkflowPhaseTimingSelect;
+
+const MODEL_USAGE_RUN_TIMING_SELECT = {
+  cacheCreationInputTokens: true,
+  cacheReadInputTokens: true,
+  estimatedCostUsd: true
+} as const satisfies Prisma.WorkflowPhaseTimingSelect;
+
+const RUN_TIMING_SELECT = {
+  ...BASE_RUN_TIMING_SELECT,
+  ...MODEL_USAGE_RUN_TIMING_SELECT
+} as const satisfies Prisma.WorkflowPhaseTimingSelect;
+
+type BaseRunTimingRecord = Prisma.WorkflowPhaseTimingGetPayload<{
+  select: typeof BASE_RUN_TIMING_SELECT;
+}>;
+
+type ModelUsageRunTimingFields = {
+  cacheCreationInputTokens: number | null;
+  cacheReadInputTokens: number | null;
+  estimatedCostUsd: number | null;
+};
 
 type RunTimingRecord = Prisma.WorkflowPhaseTimingGetPayload<{
   select: typeof RUN_TIMING_SELECT;
@@ -154,6 +175,9 @@ function toWaterfallItem(timing: RunTimingRecord): RunTimingWaterfallItem {
     durationMs: timing.durationMs,
     inputCount: timing.inputCount,
     outputCount: timing.outputCount,
+    cacheCreationInputTokens: timing.cacheCreationInputTokens,
+    cacheReadInputTokens: timing.cacheReadInputTokens,
+    estimatedCostUsd: timing.estimatedCostUsd,
     retrievedChunkCount: timing.retrievedChunkCount,
     citationCount: timing.citationCount,
     findingCount: timing.findingCount,
@@ -262,18 +286,64 @@ function buildDocumentProcessingTimingRun(input: {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isModelUsageTimingSelectValidationError(error: unknown): boolean {
+  if (!isRecord(error) || error.name !== "PrismaClientValidationError") {
+    return false;
+  }
+
+  const message = typeof error.message === "string" ? error.message : "";
+  return [
+    "cacheCreationInputTokens",
+    "cacheReadInputTokens",
+    "estimatedCostUsd"
+  ].some((fieldName) => message.includes(fieldName));
+}
+
+function toRunTimingRecord(
+  timing: BaseRunTimingRecord & Partial<ModelUsageRunTimingFields>
+): RunTimingRecord {
+  return {
+    ...timing,
+    cacheCreationInputTokens: timing.cacheCreationInputTokens ?? null,
+    cacheReadInputTokens: timing.cacheReadInputTokens ?? null,
+    estimatedCostUsd: timing.estimatedCostUsd ?? null
+  };
+}
+
 async function getRunTimings(
   client: RunTimingClient,
   where: Prisma.WorkflowPhaseTimingWhereInput
 ): Promise<RunTimingRecord[]> {
-  return client.workflowPhaseTiming.findMany({
-    where,
-    select: RUN_TIMING_SELECT,
-    orderBy: [
-      { startedAt: "asc" },
-      { id: "asc" }
-    ]
-  });
+  const orderBy = [
+    { startedAt: "asc" },
+    { id: "asc" }
+  ] as const satisfies Prisma.WorkflowPhaseTimingOrderByWithRelationInput[];
+
+  try {
+    const timings = await client.workflowPhaseTiming.findMany({
+      where,
+      select: RUN_TIMING_SELECT,
+      orderBy
+    });
+
+    return timings.map(toRunTimingRecord);
+  } catch (error) {
+    if (!isModelUsageTimingSelectValidationError(error)) {
+      throw error;
+    }
+
+    const timings = await client.workflowPhaseTiming.findMany({
+      where,
+      select: BASE_RUN_TIMING_SELECT,
+      orderBy
+    });
+
+    return timings.map(toRunTimingRecord);
+  }
 }
 
 export async function getDocumentProcessingRunTimingSummary(
