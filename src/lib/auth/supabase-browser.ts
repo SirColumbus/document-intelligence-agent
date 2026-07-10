@@ -25,7 +25,7 @@ export function createSupabaseBrowserClient(config: SupabasePublicConfig): Supab
 
   const client = createClient(config.url, config.anonKey, {
     auth: {
-      autoRefreshToken: true,
+      autoRefreshToken: false,
       detectSessionInUrl: true,
       persistSession: true,
       storageKey: SUPABASE_AUTH_STORAGE_KEY

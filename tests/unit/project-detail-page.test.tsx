@@ -1,7 +1,10 @@
 import "@testing-library/jest-dom";
 import { render, screen } from "@testing-library/react";
-import { SourcesPanel } from "@/app/(workspace)/dashboard/projects/[projectId]/page";
+import ProjectDetailPage, { SourcesPanel } from "@/app/(workspace)/dashboard/projects/[projectId]/page";
+import { getCurrentUser } from "@/lib/auth/supabase-server";
 import type { ProjectDocumentListItem } from "@/lib/services/document-service";
+import { getOwnedProject } from "@/lib/services/project-service";
+import { logServerError } from "@/lib/server/logger";
 
 jest.mock("@/lib/auth/supabase-server", () => ({
   getCurrentUser: jest.fn()
@@ -25,6 +28,10 @@ jest.mock("@/lib/services/project-service", () => ({
   listProjectOptionsForUser: jest.fn()
 }));
 
+jest.mock("@/lib/server/logger", () => ({
+  logServerError: jest.fn()
+}));
+
 jest.mock("next/navigation", () => ({
   notFound: jest.fn(),
   redirect: jest.fn(),
@@ -38,6 +45,10 @@ jest.mock("@/components/upload-documents-dialog", () => ({
     <button type="button">{buttonLabel}</button>
   )
 }));
+
+const getCurrentUserMock = getCurrentUser as jest.MockedFunction<typeof getCurrentUser>;
+const getOwnedProjectMock = getOwnedProject as jest.MockedFunction<typeof getOwnedProject>;
+const logServerErrorMock = logServerError as jest.MockedFunction<typeof logServerError>;
 
 function buildProjectDocument(overrides: Partial<ProjectDocumentListItem> = {}): ProjectDocumentListItem {
   return {
@@ -63,6 +74,22 @@ function buildProjectDocument(overrides: Partial<ProjectDocumentListItem> = {}):
     ...overrides
   };
 }
+
+function transientProjectDetailError(): Error {
+  return Object.assign(new Error("Timed out fetching a new connection from the pool."), {
+    code: "P2024",
+    name: "PrismaClientKnownRequestError"
+  });
+}
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  getCurrentUserMock.mockResolvedValue({
+    id: "user_123",
+    email: "user@example.com",
+    name: "Test User"
+  });
+});
 
 test("keeps the project sources upload control available before the first upload", () => {
   render(
@@ -93,4 +120,23 @@ test("hides the project sources upload control after documents already exist", (
 
   expect(screen.queryByRole("button", { name: "Add project sources" })).not.toBeInTheDocument();
   expect(screen.getByText("source.pdf")).toBeVisible();
+});
+
+test("renders a controlled project detail fallback when the project lookup database connection is temporarily unavailable", async () => {
+  const databaseError = transientProjectDetailError();
+  getOwnedProjectMock.mockRejectedValue(databaseError);
+
+  render(await ProjectDetailPage({
+    params: Promise.resolve({ projectId: "project_123" }),
+    searchParams: Promise.resolve({})
+  }));
+
+  expect(screen.getByRole("main", { name: "Project temporarily unavailable" })).toBeVisible();
+  expect(screen.getByText("Project data is temporarily unavailable")).toBeVisible();
+  expect(screen.getByText("The database connection is not responding. Refresh in a moment; your project has not been changed.")).toBeVisible();
+  expect(getOwnedProjectMock).toHaveBeenCalledTimes(3);
+  expect(logServerErrorMock).toHaveBeenCalledWith("Project detail temporarily unavailable.", databaseError, {
+    route: "project_detail",
+    projectId: "project_123"
+  });
 });

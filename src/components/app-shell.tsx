@@ -68,8 +68,9 @@ export function AppShell({ active, children, navCounts, user }: AppShellProps): 
             <Link href="/dashboard" className="flex items-center gap-3 rounded-lg transition hover:opacity-80">
               <BrandLogo />
               <div className="min-w-0">
-                <p className="whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-950">DocMind</p>
-                <p className="whitespace-nowrap text-[11px] leading-4 text-slate-500">AI research</p>
+                <p className="whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-950">DIA</p>
+                <p className="whitespace-nowrap text-[11px] leading-4 text-slate-500">Document</p>
+                <p className="whitespace-nowrap text-[11px] leading-4 text-slate-500">Intelligence</p>
               </div>
             </Link>
           </div>

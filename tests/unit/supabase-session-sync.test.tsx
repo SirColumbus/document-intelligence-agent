@@ -100,6 +100,17 @@ test("does not clear server auth cookies when the browser Supabase session is mi
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
+test("ignores browser Supabase session lookup failures", async () => {
+  getSessionMock.mockRejectedValue(new TypeError("Failed to fetch"));
+
+  render(<SupabaseSessionSync config={config} />);
+
+  await waitFor(() => {
+    expect(getSessionMock).toHaveBeenCalledTimes(1);
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 test("does not clear server auth cookies from a passive signed-out auth event", async () => {
   getSessionMock.mockResolvedValue({
     data: {

@@ -40,8 +40,8 @@ test("adds a conservative default Prisma connection limit for Postgres URLs", ()
   const parsedUrl = new URL(databaseUrl);
 
   expect(parsedUrl.searchParams.get("sslmode")).toBe("require");
-  expect(parsedUrl.searchParams.get("connection_limit")).toBe("5");
-  expect(getPrismaConnectionLimit(databaseUrl)).toBe(5);
+  expect(parsedUrl.searchParams.get("connection_limit")).toBe("1");
+  expect(getPrismaConnectionLimit(databaseUrl)).toBe(1);
 });
 
 test("keeps an operator-provided Prisma connection limit", () => {
