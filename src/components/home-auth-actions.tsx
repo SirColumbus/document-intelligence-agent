@@ -4,6 +4,7 @@ import type { Session } from "@supabase/supabase-js";
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
+import { LandingScrollButton } from "@/components/landing-scroll-button";
 import { createSupabaseBrowserClient } from "@/lib/auth/supabase-browser";
 import { syncSupabaseSession } from "@/lib/client/auth-session";
 import type { SupabasePublicConfig } from "@/lib/env";
@@ -30,7 +31,7 @@ function getLoadingPlaceholder(variant: HomeAuthActionsVariant): JSX.Element {
   const className =
     variant === "nav"
       ? "h-10 w-[150px] rounded-full border border-[#161616]/10 bg-[#161616]/5"
-      : "h-[46px] w-[238px] rounded-full border border-[#161616]/10 bg-[#161616]/5";
+      : "h-[48px] w-[252px] border border-[#343445]/10 bg-[#343445]/5";
 
   return <div aria-hidden="true" className={className} />;
 }
@@ -126,25 +127,43 @@ export function HomeAuthActions({ config, initialAuthenticated, variant }: HomeA
     return status === "authenticated" ? (
       <Link
         href="/dashboard"
-        className="inline-flex whitespace-nowrap items-center gap-2 rounded-full border border-[#161616] bg-[#161616] px-4 py-2 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a]"
+        className="dia-hero-secondary-action inline-flex h-[54px] whitespace-nowrap items-center gap-2 bg-[#3DE9A0] px-6 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94]"
       >
         Dashboard
         <ArrowRight className="h-4 w-4" aria-hidden="true" />
       </Link>
     ) : (
       <>
-        <Link
-          href={config ? "/auth?mode=login" : "#setup"}
-          className="whitespace-nowrap rounded-full border border-[#161616]/20 bg-[#f8f8f1]/70 px-3.5 py-2 text-sm font-semibold text-[#161616] transition hover:border-[#161616] sm:px-4"
-        >
-          Login
-        </Link>
-        <Link
-          href={config ? "/auth?mode=signup" : "#setup"}
-          className="whitespace-nowrap rounded-full border border-[#161616] bg-[#161616] px-3.5 py-2 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a] sm:px-4"
-        >
-          Sign Up
-        </Link>
+        {config ? (
+          <Link
+            href="/auth?mode=login"
+            className="dia-hero-primary-action inline-flex h-[54px] whitespace-nowrap items-center bg-[#343445] px-5 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#1f1f2c] sm:px-7"
+          >
+            Login
+          </Link>
+        ) : (
+          <LandingScrollButton
+            targetId="setup"
+            className="dia-hero-primary-action inline-flex h-[54px] whitespace-nowrap items-center bg-[#343445] px-5 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#1f1f2c] sm:px-7"
+          >
+            Login
+          </LandingScrollButton>
+        )}
+        {config ? (
+          <Link
+            href="/auth?mode=signup"
+            className="dia-hero-secondary-action inline-flex h-[54px] whitespace-nowrap items-center bg-[#3DE9A0] px-5 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94] sm:px-7"
+          >
+            Sign Up
+          </Link>
+        ) : (
+          <LandingScrollButton
+            targetId="setup"
+            className="dia-hero-secondary-action inline-flex h-[54px] whitespace-nowrap items-center bg-[#3DE9A0] px-5 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94] sm:px-7"
+          >
+            Sign Up
+          </LandingScrollButton>
+        )}
       </>
     );
   }
@@ -152,34 +171,53 @@ export function HomeAuthActions({ config, initialAuthenticated, variant }: HomeA
   return status === "authenticated" ? (
     <>
       <Link
+        href="/dashboard/documents"
+        className="dia-hero-primary-action inline-flex h-12 items-center gap-2 bg-[#343445] px-6 text-sm font-semibold text-[#f6f4ee] transition hover:bg-[#1f1f2c]"
+      >
+        View documents
+      </Link>
+      <Link
         href="/dashboard"
-        className="inline-flex items-center gap-2 rounded-full border border-[#161616] bg-[#161616] px-5 py-3 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a]"
+        className="dia-hero-secondary-action inline-flex h-12 items-center gap-2 bg-[#3DE9A0] px-6 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94]"
       >
         Open dashboard
         <ArrowRight className="h-4 w-4" aria-hidden="true" />
       </Link>
-      <Link
-        href="/dashboard/documents"
-        className="inline-flex items-center gap-2 rounded-full border border-[#161616]/20 bg-[#f8f8f1]/70 px-5 py-3 text-sm font-semibold text-[#161616] transition hover:border-[#161616]"
-      >
-        View documents
-      </Link>
     </>
   ) : (
     <>
-      <Link
-        href={config ? "/auth?mode=signup" : "#setup"}
-        className="inline-flex items-center gap-2 rounded-full border border-[#161616] bg-[#161616] px-5 py-3 text-sm font-semibold text-[#f8f8f1] transition hover:bg-[#2a2a2a]"
-      >
-        Sign Up
-        <ArrowRight className="h-4 w-4" aria-hidden="true" />
-      </Link>
-      <Link
-        href={config ? "/auth?mode=login" : "#setup"}
-        className="inline-flex items-center gap-2 rounded-full border border-[#161616]/20 bg-[#f8f8f1]/70 px-5 py-3 text-sm font-semibold text-[#161616] transition hover:border-[#161616]"
-      >
-        Login
-      </Link>
+      {config ? (
+        <Link
+          href="/auth?mode=login"
+          className="dia-hero-primary-action inline-flex h-12 items-center gap-2 bg-[#343445] px-6 text-sm font-semibold text-[#f6f4ee] transition hover:bg-[#1f1f2c]"
+        >
+          Login
+        </Link>
+      ) : (
+        <LandingScrollButton
+          targetId="setup"
+          className="dia-hero-primary-action inline-flex h-12 items-center gap-2 bg-[#343445] px-6 text-sm font-semibold text-[#f6f4ee] transition hover:bg-[#1f1f2c]"
+        >
+          Login
+        </LandingScrollButton>
+      )}
+      {config ? (
+        <Link
+          href="/auth?mode=signup"
+          className="dia-hero-secondary-action inline-flex h-12 items-center gap-2 bg-[#3DE9A0] px-6 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94]"
+        >
+          Sign Up
+          <ArrowRight className="h-4 w-4" aria-hidden="true" />
+        </Link>
+      ) : (
+        <LandingScrollButton
+          targetId="setup"
+          className="dia-hero-secondary-action inline-flex h-12 items-center gap-2 bg-[#3DE9A0] px-6 text-sm font-semibold text-[#082115] transition hover:bg-[#2fdb94]"
+        >
+          Sign Up
+          <ArrowRight className="h-4 w-4" aria-hidden="true" />
+        </LandingScrollButton>
+      )}
     </>
   );
 }
