@@ -15,17 +15,20 @@ export function SupabaseSessionSync({ config }: SupabaseSessionSyncProps): null 
   useEffect(() => {
     let isMounted = true;
 
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!isMounted) {
-        return;
-      }
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!isMounted) {
+          return;
+        }
 
-      if (!data.session) {
-        return;
-      }
+        if (!data.session) {
+          return;
+        }
 
-      void syncSupabaseSession(data.session.access_token, data.session.refresh_token, data.session.expires_in).catch(() => undefined);
-    });
+        void syncSupabaseSession(data.session.access_token, data.session.refresh_token, data.session.expires_in).catch(() => undefined);
+      })
+      .catch(() => undefined);
 
     const {
       data: { subscription }
