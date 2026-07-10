@@ -1,11 +1,9 @@
 import { createHash } from "node:crypto";
-import Anthropic from "@anthropic-ai/sdk";
-import type { Message } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { AppError } from "@/lib/api-error";
-import { getEnv } from "@/lib/env";
 import { getPrisma } from "@/lib/server/prisma";
 import { getOwnedDocument } from "@/lib/services/document-service";
+import { createAnthropicMessage, getAnthropicMessageText, getConfiguredModelName } from "@/lib/services/model-call-service";
 import { findRelevantDocumentChunks, type RetrievedDocumentChunk } from "@/lib/services/rag-service";
 import type { AgentChatMessage, AgentCitation, AskDocumentQuestionResponse } from "@/types/api";
 
@@ -40,18 +38,6 @@ type NormalizedCitation = {
   quotedText: string;
   relevanceScore: number;
 };
-
-function getAnthropicClient(): Anthropic {
-  const env = getEnv();
-  return new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
-}
-
-function getClaudeText(response: Message): string {
-  return response.content
-    .filter((block): block is Extract<(typeof response.content)[number], { type: "text" }> => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-}
 
 function parseClaudeJson(text: string): unknown {
   try {
@@ -95,21 +81,23 @@ function buildAnswerPrompt(question: string, chunks: RetrievedDocumentChunk[]): 
 }
 
 async function generateGroundedAnswer(question: string, chunks: RetrievedDocumentChunk[]): Promise<z.infer<typeof answerResponseSchema>> {
-  const env = getEnv();
-  const response = await getAnthropicClient().messages.create({
-    model: env.ANTHROPIC_MODEL,
-    max_tokens: 1_800,
-    temperature: 0,
-    messages: [
-      {
-        role: "user",
-        content: buildAnswerPrompt(question, chunks)
-      }
-    ]
+  const response = await createAnthropicMessage({
+    operation: "document_question_answer",
+    params: {
+      model: getConfiguredModelName("document_question_answer"),
+      max_tokens: 1_800,
+      temperature: 0,
+      messages: [
+        {
+          role: "user",
+          content: buildAnswerPrompt(question, chunks)
+        }
+      ]
+    }
   });
 
   try {
-    return answerResponseSchema.parse(parseClaudeJson(getClaudeText(response)));
+    return answerResponseSchema.parse(parseClaudeJson(getAnthropicMessageText(response)));
   } catch {
     throw new AppError("The agent could not produce a grounded answer. Please try again.", "PROCESSING_FAILED", 502);
   }

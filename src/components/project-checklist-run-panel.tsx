@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Play, RotateCw } from "lucide-react";
 import { isApiErrorResponse, isApiSuccessResponse } from "@/lib/client/api";
 import { useAdaptivePolling } from "@/lib/client/adaptive-polling";
@@ -20,15 +20,27 @@ type ProjectChecklistRunPanelProps = {
   notReadyDocumentCount?: number;
   projectId: string;
   refreshOnMount?: boolean;
+  showOperationalTelemetry?: boolean;
+  sourcesPanel?: ReactNode;
 };
+
+type ProjectToolsTab = "checklist" | "history" | "sources";
 
 type ProjectDocumentReadinessItem = {
   id: string;
+  displayName: string;
+  fileName: string;
   status: string;
   processingState: {
+    currentStage: string;
+    stageStatus: string;
+    stalled: boolean;
+    message: string;
     progress: {
       totalChunks: number;
       indexedChunks: number;
+      pageCount: number | null;
+      percent: number;
     };
   };
 };
@@ -52,6 +64,8 @@ const PROJECT_RUN_STATES = new Set<ProjectRunState>(["pending", "processing", "c
 const TIMING_STATUSES = new Set(["RUNNING", "COMPLETED", "FAILED"]);
 const POLL_BASE_INTERVAL_MS = 2_500;
 const POLL_MAX_INTERVAL_MS = 30_000;
+const RUN_POLL_BASE_INTERVAL_MS = 1_500;
+const RUN_POLL_MAX_INTERVAL_MS = 5_000;
 const STALE_PENDING_RUN_RETRY_MS = 60_000;
 const TRANSIENT_GET_RETRY_DELAY_MS = 250;
 
@@ -89,6 +103,8 @@ function isProjectChecklistRunDocumentDetails(value: unknown): value is ProjectC
     typeof value.projectRunId === "string" &&
     typeof value.projectId === "string" &&
     typeof value.documentId === "string" &&
+    (typeof value.fileName === "string" || value.fileName === undefined) &&
+    (typeof value.displayName === "string" || value.displayName === undefined) &&
     isStringOrNull(value.projectDocumentId) &&
     isStringOrNull(value.documentRunId) &&
     isProjectChecklistRunDocumentStatus(value.status) &&
@@ -153,9 +169,17 @@ function isProjectDocumentReadinessItem(value: unknown): value is ProjectDocumen
 
   return (
     typeof value.id === "string" &&
+    typeof value.displayName === "string" &&
+    typeof value.fileName === "string" &&
     typeof value.status === "string" &&
+    typeof value.processingState.currentStage === "string" &&
+    typeof value.processingState.stageStatus === "string" &&
+    typeof value.processingState.stalled === "boolean" &&
+    typeof value.processingState.message === "string" &&
     typeof value.processingState.progress.totalChunks === "number" &&
-    typeof value.processingState.progress.indexedChunks === "number"
+    typeof value.processingState.progress.indexedChunks === "number" &&
+    isNumberOrNull(value.processingState.progress.pageCount) &&
+    typeof value.processingState.progress.percent === "number"
   );
 }
 
@@ -192,6 +216,7 @@ function isRunTimingWaterfallItem(value: unknown): value is RunTimingWaterfallIt
     typeof value.startedAt === "string" &&
     isStringOrNull(value.completedAt) &&
     isStringOrNull(value.failedAt) &&
+    isStringOrNull(value.projectRunDocumentId) &&
     isNumberOrNull(value.durationMs) &&
     isNumberOrNull(value.inputCount) &&
     isNumberOrNull(value.outputCount) &&
@@ -244,6 +269,58 @@ function countUnreadyProjectDocuments(documentList: ProjectDocumentReadinessResp
   const unreadyVisibleDocumentCount = documentList.documents.filter((document) => !isProjectDocumentChecklistReady(document)).length;
 
   return unknownDocumentCount + unreadyVisibleDocumentCount;
+}
+
+function formatReadinessStageLabel(document: ProjectDocumentReadinessItem): string {
+  const processingState = document.processingState;
+
+  if (isProjectDocumentChecklistReady(document)) {
+    return "Ready";
+  }
+
+  if (processingState.stalled) {
+    return "Stalled";
+  }
+
+  if (processingState.stageStatus === "FAILED" || document.status === "FAILED") {
+    return "Failed";
+  }
+
+  if (processingState.currentStage === "QUEUED") {
+    return "Queued";
+  }
+
+  if (processingState.currentStage === "TEXT_EXTRACTION") {
+    return "Extracting";
+  }
+
+  if (processingState.currentStage === "CHUNKING") {
+    return "Chunking";
+  }
+
+  if (processingState.currentStage === "EMBEDDING_INDEXING") {
+    return "Indexing";
+  }
+
+  if (processingState.currentStage === "METADATA_EXTRACTION") {
+    return "Metadata";
+  }
+
+  return document.status.charAt(0) + document.status.slice(1).toLowerCase();
+}
+
+function formatReadinessDetail(document: ProjectDocumentReadinessItem): string {
+  const progress = document.processingState.progress;
+
+  if (progress.totalChunks > 0) {
+    return `${progress.indexedChunks}/${progress.totalChunks} chunks indexed`;
+  }
+
+  if (typeof progress.pageCount === "number" && progress.pageCount > 0) {
+    return `${progress.pageCount} page${progress.pageCount === 1 ? "" : "s"} parsed`;
+  }
+
+  return document.processingState.message;
 }
 
 function mergeRun(runs: ProjectChecklistRunDetails[], run: ProjectChecklistRunDetails): ProjectChecklistRunDetails[] {
@@ -341,16 +418,108 @@ function formatCostUsd(costUsd: number): string {
   return `$${costUsd.toFixed(2)}`;
 }
 
-function documentStatusLabel(document: ProjectChecklistRunDocumentDetails): string {
+function timingStartedAtMs(timing: RunTimingWaterfallItem): number {
+  const parsed = Date.parse(timing.startedAt);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function timingPhaseLabel(phaseName: string): string | null {
+  if (phaseName === "project_queue_wait") {
+    return "Queued for checklist";
+  }
+
+  if (phaseName === "project_document_claim_wait") {
+    return "Starting checklist";
+  }
+
+  if (phaseName === "context_selection") {
+    return "Selecting evidence";
+  }
+
+  if (phaseName === "retrieval_batch") {
+    return "Retrieving evidence";
+  }
+
+  if (phaseName === "model_document_checklist_batch" || phaseName === "provider_latency") {
+    return "Analyzing with model";
+  }
+
+  if (phaseName === "citation_support_batch") {
+    return "Verifying citations";
+  }
+
+  if (phaseName === "finding_persistence_batch") {
+    return "Saving findings";
+  }
+
+  if (phaseName === "matrix_persistence") {
+    return "Saving matrix cells";
+  }
+
+  return null;
+}
+
+function documentActivePhaseLabel(
+  document: ProjectChecklistRunDocumentDetails,
+  timing: ProjectChecklistRunTimingResponse | null
+): string | null {
+  if (!timing) {
+    return null;
+  }
+
+  const documentTimingRows = timing.waterfall
+    .filter((item) => item.projectRunDocumentId === document.id)
+    .sort((first, second) => timingStartedAtMs(first) - timingStartedAtMs(second));
+
+  const runningLabel = documentTimingRows
+    .filter((item) => item.status === "RUNNING")
+    .map((item) => timingPhaseLabel(item.phaseName))
+    .filter((label): label is string => label !== null)
+    .at(-1);
+
+  if (runningLabel) {
+    return runningLabel;
+  }
+
+  return documentTimingRows
+    .filter((item) => item.status === "COMPLETED")
+    .map((item) => timingPhaseLabel(item.phaseName))
+    .filter((label): label is string => label !== null)
+    .at(-1) ?? null;
+}
+
+function projectActivePhaseLabel(timing: ProjectChecklistRunTimingResponse | null): string | null {
+  if (!timing) {
+    return null;
+  }
+
+  const runningLabels = timing.waterfall
+    .filter((item) => item.status === "RUNNING")
+    .sort((first, second) => timingStartedAtMs(first) - timingStartedAtMs(second))
+    .map((item) => timingPhaseLabel(item.phaseName))
+    .filter((label): label is string => label !== null);
+
+  return runningLabels.at(-1) ?? null;
+}
+
+function documentStatusLabel(
+  document: ProjectChecklistRunDocumentDetails,
+  timing: ProjectChecklistRunTimingResponse | null
+): string {
   if (document.status === "QUEUED") {
     return "Queued";
   }
 
   if (document.status === "STARTING_CHECKLIST") {
-    return "Waiting on model capacity";
+    return documentActivePhaseLabel(document, timing) ?? "Starting checklist";
   }
 
   if (document.status === "RUNNING_CHECKLIST") {
+    const phaseLabel = documentActivePhaseLabel(document, timing);
+    if (phaseLabel && document.completedQuestions === 0) {
+      return phaseLabel;
+    }
+
     return `${document.completedQuestions}/${document.totalQuestions} checks persisted`;
   }
 
@@ -367,6 +536,18 @@ function documentStatusLabel(document: ProjectChecklistRunDocumentDetails): stri
   }
 
   return document.failureReason ?? "Failed";
+}
+
+function documentDisplayName(document: ProjectChecklistRunDocumentDetails, index: number): string {
+  if (typeof document.displayName === "string" && document.displayName.trim().length > 0) {
+    return document.displayName.trim();
+  }
+
+  if (typeof document.fileName === "string" && document.fileName.trim().length > 0) {
+    return document.fileName.trim();
+  }
+
+  return `Document ${index + 1}`;
 }
 
 function summarizeTiming(timing: ProjectChecklistRunTimingResponse | null): {
@@ -553,14 +734,14 @@ async function fetchProjectChecklistRunList(projectId: string, options: { signal
   return payload.data.runs;
 }
 
-async function fetchProjectDocumentReadinessCount(projectId: string, options: { signal?: AbortSignal } = {}): Promise<number> {
+async function fetchProjectDocumentReadiness(projectId: string, options: { signal?: AbortSignal } = {}): Promise<ProjectDocumentReadinessResponse> {
   const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/documents`, options);
 
   if (!isApiSuccessResponse(payload, isProjectDocumentReadinessResponse)) {
     throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load project document readiness.");
   }
 
-  return countUnreadyProjectDocuments(payload.data);
+  return payload.data;
 }
 
 function hasMeaningfulRunRefresh(
@@ -591,10 +772,18 @@ export function ProjectChecklistRunPanel({
   initialRuns,
   notReadyDocumentCount = 0,
   projectId,
-  refreshOnMount = true
+  refreshOnMount = true,
+  showOperationalTelemetry = false,
+  sourcesPanel
 }: ProjectChecklistRunPanelProps): JSX.Element {
+  const [activeTab, setActiveTab] = useState<ProjectToolsTab>("checklist");
   const [runs, setRuns] = useState(initialRuns);
-  const [readinessOverride, setReadinessOverride] = useState<{ projectId: string; notReadyDocumentCount: number } | null>(null);
+  const [readinessOverride, setReadinessOverride] = useState<{
+    projectId: string;
+    notReadyDocumentCount: number;
+    documents: ProjectDocumentReadinessItem[];
+    totalCount: number;
+  } | null>(null);
   const [isStarting, setIsStarting] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -621,6 +810,7 @@ export function ProjectChecklistRunPanel({
   const currentNotReadyDocumentCount = readinessOverride?.projectId === projectId
     ? readinessOverride.notReadyDocumentCount
     : notReadyDocumentCount;
+  const currentReadinessDocuments = readinessOverride?.projectId === projectId ? readinessOverride.documents : [];
   const hasUnreadyDocuments = currentNotReadyDocumentCount > 0;
   const canRunChecklist = hasDocuments && !hasUnreadyDocuments && !isStarting && (!isRunning || canRetryStaleRun);
   const latestProgress = latestRun && latestRun.totalQuestions > 0
@@ -639,10 +829,35 @@ export function ProjectChecklistRunPanel({
       ? "A project checklist run is already in progress."
       : undefined;
   const sortedRuns = useMemo(() => runs.slice(0, 5), [runs]);
-  const latestTiming = latestRun ? timingByRunId[latestRun.id] ?? null : null;
+  const toolsTabs = useMemo<Array<{ id: ProjectToolsTab; label: string }>>(() => {
+    const tabs: Array<{ id: ProjectToolsTab; label: string }> = [
+      { id: "checklist", label: "Checklist" },
+      { id: "history", label: "Run history" }
+    ];
+
+    if (sourcesPanel) {
+      tabs.push({ id: "sources", label: "Sources" });
+    }
+
+    return tabs;
+  }, [sourcesPanel]);
+  const latestTiming = showOperationalTelemetry && latestRun ? timingByRunId[latestRun.id] ?? null : null;
   const timingSummary = useMemo(() => summarizeTiming(latestTiming), [latestTiming]);
+  const latestActivePhaseLabel = projectActivePhaseLabel(latestTiming);
   const visibleDocuments = latestRun?.documents.slice(0, 7) ?? [];
-  const latestRunTimingId = latestRun && latestRun.documents.length > 0 ? latestRun.id : null;
+  const visibleReadinessDocuments = currentReadinessDocuments
+    .filter((document) => !isProjectDocumentChecklistReady(document))
+    .slice(0, 7);
+  const readinessProgress = visibleReadinessDocuments.length > 0
+    ? Math.round(
+        visibleReadinessDocuments.reduce(
+          (sum, document) => sum + Math.min(100, Math.max(0, document.processingState.progress.percent)),
+          0
+        ) / visibleReadinessDocuments.length
+      )
+    : 0;
+  const hiddenReadinessDocumentCount = Math.max(currentNotReadyDocumentCount - visibleReadinessDocuments.length, 0);
+  const latestRunTimingId = showOperationalTelemetry && latestRun && latestRun.documents.length > 0 ? latestRun.id : null;
   const latestRunTimingUpdatedAt = latestRun && latestRun.documents.length > 0 ? latestRun.updatedAt : null;
 
   const refreshProjectChecklistRuns = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<void> => {
@@ -690,10 +905,12 @@ export function ProjectChecklistRunPanel({
   }, [hasDocuments, refreshOnMount, refreshProjectChecklistRuns]);
 
   const refreshProjectDocumentReadiness = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<void> => {
-    const refreshedNotReadyDocumentCount = await fetchProjectDocumentReadinessCount(projectId, options);
+    const refreshedReadiness = await fetchProjectDocumentReadiness(projectId, options);
     setReadinessOverride({
       projectId,
-      notReadyDocumentCount: refreshedNotReadyDocumentCount
+      notReadyDocumentCount: countUnreadyProjectDocuments(refreshedReadiness),
+      documents: refreshedReadiness.documents,
+      totalCount: refreshedReadiness.totalCount
     });
   }, [projectId]);
 
@@ -724,8 +941,8 @@ export function ProjectChecklistRunPanel({
 
   useAdaptivePolling({
     enabled: isRunning,
-    baseIntervalMs: POLL_BASE_INTERVAL_MS,
-    maxIntervalMs: POLL_MAX_INTERVAL_MS,
+    baseIntervalMs: RUN_POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: RUN_POLL_MAX_INTERVAL_MS,
     resetKey: pollResetKey,
     poll: async ({ signal }) => {
       await refreshProjectChecklistRuns({ signal });
@@ -735,12 +952,12 @@ export function ProjectChecklistRunPanel({
     }
   });
 
-  const refreshLatestRunTiming = useCallback(async (runId: string): Promise<void> => {
+  const refreshLatestRunTiming = useCallback(async (runId: string, options: { signal?: AbortSignal } = {}): Promise<void> => {
     const requestVersion = timingRequestVersionRef.current + 1;
     timingRequestVersionRef.current = requestVersion;
 
     try {
-      const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/checklist-runs/${runId}/timing`);
+      const payload = await readGetJsonWithRetry(`/api/projects/${projectId}/checklist-runs/${runId}/timing`, options);
 
       if (timingRequestVersionRef.current !== requestVersion) {
         return;
@@ -776,6 +993,21 @@ export function ProjectChecklistRunPanel({
       timingRequestVersionRef.current += 1;
     };
   }, [latestRunTimingId, latestRunTimingUpdatedAt, refreshLatestRunTiming]);
+
+  useAdaptivePolling({
+    enabled: showOperationalTelemetry && isRunning && latestRunTimingId !== null,
+    baseIntervalMs: RUN_POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: RUN_POLL_MAX_INTERVAL_MS,
+    resetKey: latestRunTimingId ? `${latestRunTimingId}:${latestRunTimingUpdatedAt ?? ""}` : null,
+    poll: async ({ signal }) => {
+      if (latestRunTimingId) {
+        await refreshLatestRunTiming(latestRunTimingId, { signal });
+      }
+    },
+    onError: (refreshError: unknown) => {
+      setTimingError(refreshError instanceof Error ? refreshError.message : "Could not load project checklist timing.");
+    }
+  });
 
   async function startProjectChecklistRun(): Promise<void> {
     if (!canRunChecklist) {
@@ -818,23 +1050,68 @@ export function ProjectChecklistRunPanel({
   }
 
   return (
-    <section aria-labelledby="project-checklist-title" className="border-b border-[#e4e2de] px-6 py-5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 id="project-checklist-title" className="text-[15px] font-medium leading-5 text-[#20201f]">
-            Project checklist
-          </h2>
-          <p className="mt-1 text-[13px] leading-[18px] text-[#6f6f6b]">
-            Run cited checklist review across project member documents.
-          </p>
+    <section aria-label="Project tools">
+      <div className="mb-2 px-1">
+        <div
+          className={[
+            "grid gap-1 rounded-[9px] bg-[#f6f5f2] p-1 text-[12px] font-medium text-[#696762]",
+            sourcesPanel ? "grid-cols-3" : "grid-cols-2"
+          ].join(" ")}
+          role="tablist"
+          aria-label="Project tool tabs"
+        >
+          {toolsTabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                id={`project-tools-tab-${tab.id}`}
+                role="tab"
+                aria-controls={`project-tools-panel-${tab.id}`}
+                aria-selected={isActive}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                }}
+                className={[
+                  "inline-flex h-8 min-w-0 items-center justify-center rounded-[7px] border px-2 transition focus:outline-none focus-visible:ring-1 focus-visible:ring-[#9b9891] focus-visible:ring-offset-1 focus-visible:ring-offset-[#f6f5f2]",
+                  isActive
+                    ? "border-[#d8d7d4] bg-white text-[#20201f] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
+                    : "border-transparent text-[#696762] hover:bg-white/70 hover:text-[#20201f]"
+                ].join(" ")}
+              >
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
-        {latestRun ? (
-          <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium leading-none ${statusClasses(latestRun.runState)}`}>
-            {statusIcon(latestRun.runState)}
-            {statusLabel(latestRun.runState)}
-          </span>
-        ) : null}
       </div>
+
+      <div className="overflow-hidden rounded-[14px] border border-[#d8d7d4] bg-white text-[#20201f]">
+      {activeTab === "checklist" ? (
+        <div
+          id="project-tools-panel-checklist"
+          role="tabpanel"
+          aria-labelledby="project-tools-tab-checklist"
+          className="px-6 py-5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 id="project-checklist-title" className="text-[15px] font-medium leading-5 text-[#20201f]">
+                Project checklist
+              </h2>
+              <p className="mt-1 text-[13px] leading-[18px] text-[#6f6f6b]">
+                Run cited checklist review across project member documents.
+              </p>
+            </div>
+            {latestRun ? (
+              <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium leading-none ${statusClasses(latestRun.runState)}`}>
+                {statusIcon(latestRun.runState)}
+                {statusLabel(latestRun.runState)}
+              </span>
+            ) : null}
+          </div>
 
       <button
         type="button"
@@ -856,9 +1133,48 @@ export function ProjectChecklistRunPanel({
       ) : null}
 
       {hasDocuments && hasUnreadyDocuments ? (
-        <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-[17px] text-amber-800">
-          {currentNotReadyDocumentCount} of {documentCount} project document{documentCount === 1 ? "" : "s"} {currentNotReadyDocumentCount === 1 ? "is" : "are"} still extracting or indexing. Checklist unlocks when indexing completes.
-        </p>
+        <div className="mt-4 rounded-lg border border-[#eceae6] bg-[#faf9f7] p-3" aria-live="polite">
+          <div className="flex items-center justify-between gap-3 text-[12px]">
+            <p className="font-medium text-[#343431]">Preparing documents</p>
+            <span className="shrink-0 text-[#8a8882]">Processing</span>
+          </div>
+          <div
+            aria-label="Document preparation progress"
+            aria-valuemax={100}
+            aria-valuemin={0}
+            aria-valuenow={readinessProgress}
+            className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e8e5df]"
+            role="progressbar"
+          >
+            <div className="h-full rounded-full bg-[#111]" style={{ width: `${readinessProgress}%` }} />
+          </div>
+          <p className="mt-2 text-[12px] leading-[17px] text-[#686762]">
+            Waiting for extraction, chunking, and indexing.
+          </p>
+          {visibleReadinessDocuments.length > 0 ? (
+            <ul className="mt-3 space-y-1.5">
+              {visibleReadinessDocuments.map((document) => (
+                <li key={document.id} className="flex items-center justify-between gap-3 rounded-md border border-[#eceae6] bg-white px-2 py-1.5">
+                  <span className="min-w-0 truncate text-[12px] font-medium text-[#3d3c38]">
+                    {document.displayName || document.fileName}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[#77736d]">
+                    {formatReadinessStageLabel(document)} - {formatReadinessDetail(document)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-3 rounded-md border border-[#eceae6] bg-white px-2 py-1.5 text-[12px] text-[#77736d]">
+              Loading document status...
+            </p>
+          )}
+          {hiddenReadinessDocumentCount > 0 ? (
+            <p className="mt-2 text-[11px] leading-[16px] text-[#77736d]">
+              {hiddenReadinessDocumentCount} more document{hiddenReadinessDocumentCount === 1 ? "" : "s"} still processing.
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       {latestRun ? (
@@ -871,15 +1187,20 @@ export function ProjectChecklistRunPanel({
             <div className="h-full rounded-full bg-[#111]" style={{ width: `${latestProgress}%` }} />
           </div>
           <p className="mt-2 text-[12px] leading-[17px] text-[#686762]">{formatRunSummary(latestRun)}</p>
+          {isRunning && latestActivePhaseLabel ? (
+            <p className="mt-1 text-[11px] leading-[16px] text-[#77736d]">
+              Current phase: {latestActivePhaseLabel}
+            </p>
+          ) : null}
           {visibleDocuments.length > 0 ? (
             <ul className="mt-3 space-y-1.5">
               {visibleDocuments.map((document, index) => (
                 <li key={document.id} className="flex items-center justify-between gap-3 rounded-md border border-[#eceae6] bg-white px-2 py-1.5">
                   <span className="min-w-0 truncate text-[12px] font-medium text-[#3d3c38]">
-                    Document {index + 1}
+                    {documentDisplayName(document, index)}
                   </span>
                   <span className={document.status === "FAILED" ? "shrink-0 text-[11px] text-red-700" : document.status === "STARTING_CHECKLIST" ? "shrink-0 text-[11px] text-sky-700" : "shrink-0 text-[11px] text-[#77736d]"}>
-                    {documentStatusLabel(document)}
+                    {documentStatusLabel(document, latestTiming)}
                   </span>
                 </li>
               ))}
@@ -908,24 +1229,48 @@ export function ProjectChecklistRunPanel({
         </p>
       )}
 
-      {error ? <p className="mt-3 text-[12px] leading-[17px] text-red-700">{error}</p> : null}
-
-      {sortedRuns.length > 0 ? (
-        <div className="mt-5">
-          <h3 className="text-[12px] font-medium uppercase tracking-[0.08em] text-[#8a8882]">Run history</h3>
-          <ul className="mt-2 space-y-2">
-            {sortedRuns.map((run) => (
-              <li key={run.id} className="rounded-lg border border-[#eceae6] bg-white px-3 py-2">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="truncate text-[13px] font-medium text-[#343431]">{formatRunTitle(run)}</span>
-                  <span className="shrink-0 text-[11px] text-[#8a8882]">{formatDateTime(run.createdAt)}</span>
-                </div>
-                <p className="mt-1 truncate text-[12px] text-[#77736d]">{run.templateName}</p>
-              </li>
-            ))}
-          </ul>
+          {error ? <p className="mt-3 text-[12px] leading-[17px] text-red-700">{error}</p> : null}
         </div>
       ) : null}
+
+      {activeTab === "history" ? (
+        <div
+          id="project-tools-panel-history"
+          role="tabpanel"
+          aria-labelledby="project-tools-tab-history"
+          className="px-6 py-5"
+        >
+          <h2 className="text-[15px] font-medium leading-5 text-[#20201f]">Run history</h2>
+          {sortedRuns.length > 0 ? (
+            <ul className="mt-2 space-y-2">
+              {sortedRuns.map((run) => (
+                <li key={run.id} className="rounded-lg border border-[#eceae6] bg-white px-3 py-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="truncate text-[13px] font-medium text-[#343431]">{formatRunTitle(run)}</span>
+                    <span className="shrink-0 text-[11px] text-[#8a8882]">{formatDateTime(run.createdAt)}</span>
+                  </div>
+                  <p className="mt-1 truncate text-[12px] text-[#77736d]">{run.templateName}</p>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-4 rounded-lg border border-[#eceae6] bg-[#faf9f7] px-3 py-2 text-[12px] leading-[17px] text-[#686762]">
+              No project checklist runs yet.
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {activeTab === "sources" && sourcesPanel ? (
+        <div
+          id="project-tools-panel-sources"
+          role="tabpanel"
+          aria-labelledby="project-tools-tab-sources"
+        >
+          {sourcesPanel}
+        </div>
+      ) : null}
+      </div>
     </section>
   );
 }

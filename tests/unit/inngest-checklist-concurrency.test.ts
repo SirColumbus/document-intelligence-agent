@@ -31,7 +31,7 @@ describe("project checklist Inngest concurrency", () => {
     mockCreateFunction.mockClear();
   });
 
-  it("registers global and per-user gates for project document workers", async () => {
+  it("registers only Inngest-supported global and per-user gates for project document workers", async () => {
     await import("@/inngest/functions/run-project-checklist-document");
 
     expect(mockCreateFunction).toHaveBeenCalledTimes(1);

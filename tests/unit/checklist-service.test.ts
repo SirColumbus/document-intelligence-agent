@@ -8,7 +8,6 @@ import {
   CHECKLIST_QUESTION_CONCURRENCY,
   PROJECT_CHECKLIST_DOCUMENT_CONCURRENCY,
   PROJECT_CHECKLIST_RUN_HEARTBEAT_INTERVAL_MS,
-  PROJECT_MATRIX_CELL_EVIDENCE_PAGE_SIZE,
   failUnqueuedChecklistRun,
   failUnqueuedProjectChecklistRun,
   getProjectMatrixData,
@@ -43,7 +42,14 @@ jest.mock("@anthropic-ai/sdk", () => ({
 }));
 
 jest.mock("@/lib/env", () => ({
-  getEnv: jest.fn()
+  getEnv: jest.fn(),
+  getModelProviderIdForOperation: jest.fn(() => "anthropic"),
+  requireModelProviderConfig: jest.fn(() => ({
+    provider: "anthropic",
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: undefined
+  }))
 }));
 
 jest.mock("@/lib/server/prisma", () => ({
@@ -196,6 +202,10 @@ function isCitationSupportBatchRequest(request: unknown): boolean {
 
 function isBatchFindingRequest(request: unknown): boolean {
   return getClaudeRequestText(request).includes("Evaluate multiple checklist questions for one owned document");
+}
+
+function isItemFindingRequest(request: unknown): boolean {
+  return getClaudeRequestText(request).includes("Evaluate one checklist question using only the provided document sources.");
 }
 
 function getBatchQuestionIds(request: unknown): string[] {
@@ -482,6 +492,10 @@ function buildProjectRunRecord(overrides: Record<string, unknown> = {}): Record<
         projectRunId: "project_run_123",
         projectId: "project_123",
         documentId: "doc_123",
+        document: {
+          fileName: "contract.pdf",
+          displayName: "Contract.pdf"
+        },
         projectDocumentId: "membership_123",
         documentRunId: null,
         userId: "user_123",
@@ -926,7 +940,18 @@ function mockPrisma(overrides: Partial<PrismaMocks["prisma"]> = {}): PrismaMocks
   };
   const defaultPrisma = {
     $transaction: jest.fn(),
-    $queryRaw: jest.fn().mockResolvedValue([{ indexedChunkCount: 1 }]),
+    $queryRaw: jest.fn().mockResolvedValue([
+      { documentId: "doc_123", status: "EXTRACTED", totalChunkCount: 1, unembeddedChunkCount: 0, indexedChunkCount: 1 },
+      { documentId: "doc_456", status: "EXTRACTED", totalChunkCount: 1, unembeddedChunkCount: 0, indexedChunkCount: 1 },
+      { documentId: "doc_remaining", status: "EXTRACTED", totalChunkCount: 1, unembeddedChunkCount: 0, indexedChunkCount: 1 },
+      ...Array.from({ length: 10 }, (_, index) => ({
+        documentId: `doc_${index + 1}`,
+        status: "EXTRACTED",
+        totalChunkCount: 1,
+        unembeddedChunkCount: 0,
+        indexedChunkCount: 1
+      }))
+    ]),
     project: {
       findFirst: jest.fn().mockResolvedValue({ id: "project_123" })
     },
@@ -1602,7 +1627,7 @@ describe("checklist service", () => {
       status: "RUNNING"
     });
 
-    expect(enqueueDocumentRun).toHaveBeenCalledTimes(1);
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(2);
     expect(enqueueDocumentRun).toHaveBeenCalledWith({
       projectId: "project_123",
       runId: "project_run_123",
@@ -1610,9 +1635,13 @@ describe("checklist service", () => {
       documentId: "doc_4",
       userId: "user_123"
     });
-    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
-      projectRunDocumentId: "project_run_document_5"
-    }));
+    expect(enqueueDocumentRun).toHaveBeenCalledWith({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_5",
+      documentId: "doc_5",
+      userId: "user_123"
+    });
     expect(execution.projectDocuments()).toEqual(expect.arrayContaining([
       expect.objectContaining({
         id: "project_run_document_2",
@@ -1628,7 +1657,7 @@ describe("checklist service", () => {
       }),
       expect.objectContaining({
         id: "project_run_document_5",
-        status: "QUEUED"
+        status: "STARTING_CHECKLIST"
       })
     ]));
   });
@@ -1650,7 +1679,7 @@ describe("checklist service", () => {
       status: "RUNNING"
     });
 
-    expect(enqueueDocumentRun).toHaveBeenCalledTimes(PROJECT_CHECKLIST_DOCUMENT_CONCURRENCY);
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(3);
     for (const documentIndex of [1, 2, 3]) {
       expect(enqueueDocumentRun).toHaveBeenCalledWith({
         projectId: "project_123",
@@ -1688,17 +1717,16 @@ describe("checklist service", () => {
       status: "RUNNING"
     });
 
-    expect(enqueueDocumentRun).toHaveBeenCalledTimes(1);
-    expect(enqueueDocumentRun).toHaveBeenCalledWith({
-      projectId: "project_123",
-      runId: "project_run_123",
-      projectRunDocumentId: "project_run_document_3",
-      documentId: "doc_3",
-      userId: "user_123"
-    });
-    expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
-      projectRunDocumentId: "project_run_document_4"
-    }));
+    expect(enqueueDocumentRun).toHaveBeenCalledTimes(3);
+    for (const documentIndex of [3, 4, 5]) {
+      expect(enqueueDocumentRun).toHaveBeenCalledWith({
+        projectId: "project_123",
+        runId: "project_run_123",
+        projectRunDocumentId: `project_run_document_${documentIndex}`,
+        documentId: `doc_${documentIndex}`,
+        userId: "user_123"
+      });
+    }
     expect(enqueueDocumentRun).not.toHaveBeenCalledWith(expect.objectContaining({
       projectRunDocumentId: "project_run_document_6"
     }));
@@ -1869,6 +1897,50 @@ describe("checklist service", () => {
     });
 
     expect(execution.prisma.projectChecklistRunDocument.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "FAILED"
+      })
+    }));
+  });
+
+  it("treats duplicate project checklist document events as idempotent while another worker owns the row", async () => {
+    const startedDocument = buildProjectRunDocumentRecord({
+      id: "project_run_document_1",
+      documentId: "doc_1",
+      status: "STARTING_CHECKLIST",
+      startedAt: new Date("2026-06-29T12:00:00.000Z")
+    });
+    const { prisma } = mockPrisma({
+      projectChecklistRunDocument: {
+        findMany: jest.fn().mockResolvedValue([startedDocument]),
+        findFirst: jest.fn().mockResolvedValue(startedDocument),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 })
+      },
+      checklistRun: {
+        create: jest.fn().mockResolvedValue({ id: "run_doc_1" }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(buildRunRecord({
+          id: "run_doc_1",
+          documentId: "doc_1"
+        }))
+      }
+    } as Partial<PrismaMocks["prisma"]>);
+
+    await expect(runProjectChecklistDocument({
+      projectId: "project_123",
+      runId: "project_run_123",
+      projectRunDocumentId: "project_run_document_1",
+      documentId: "doc_1",
+      userId: "user_123"
+    })).resolves.toMatchObject({
+      id: "project_run_document_1",
+      status: "STARTING_CHECKLIST"
+    });
+
+    expect(prisma.checklistRun.create).not.toHaveBeenCalled();
+    expect(mockMessagesCreate).not.toHaveBeenCalled();
+    expect(prisma.projectChecklistRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
         status: "FAILED"
       })
@@ -2164,7 +2236,7 @@ describe("checklist service", () => {
 
   it("starts a project checklist run for an owned project using project document memberships", async () => {
     const { tx, prisma } = mockPrisma();
-    tx.projectDocument.findMany.mockResolvedValue([
+    prisma.projectDocument.findMany.mockResolvedValue([
       {
         id: "membership_123",
         documentId: "doc_123"
@@ -2198,7 +2270,7 @@ describe("checklist service", () => {
       }
     });
 
-    expect(tx.project.findFirst).toHaveBeenCalledWith({
+    expect(prisma.project.findFirst).toHaveBeenCalledWith({
       where: {
         id: "project_123",
         userId: "user_123",
@@ -2209,7 +2281,7 @@ describe("checklist service", () => {
         id: true
       }
     });
-    expect(tx.projectDocument.findMany).toHaveBeenCalledWith({
+    expect(prisma.projectDocument.findMany).toHaveBeenCalledWith({
       where: {
         projectId: "project_123",
         userId: "user_123",
@@ -2288,9 +2360,42 @@ describe("checklist service", () => {
     expect(tx.projectChecklistRun.create).not.toHaveBeenCalled();
   });
 
+  it("reuses a project checklist run that wins a concurrent active-run insert race", async () => {
+    const { tx, prisma } = mockPrisma();
+    tx.projectChecklistRun.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: "project_run_raced" });
+    tx.projectChecklistRun.create.mockRejectedValueOnce(Object.assign(new Error("Unique constraint failed"), {
+      code: "P2002"
+    }));
+    prisma.projectChecklistRun.findFirst.mockResolvedValue(buildProjectRunRecord({
+      id: "project_run_raced"
+    }));
+
+    await expect(startProjectChecklistRun({ projectId: "project_123", userId: "user_123" })).resolves.toMatchObject({
+      reused: true,
+      run: {
+        id: "project_run_raced",
+        projectId: "project_123"
+      }
+    });
+
+    expect(tx.projectChecklistRun.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        activeRunKey: "project-checklist:user_123:project_123:template_123"
+      })
+    }));
+    expect(tx.projectChecklistRun.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        activeRunKey: "project-checklist:user_123:project_123:template_123",
+        userId: "user_123"
+      })
+    }));
+  });
+
   it("starts future project checklist runs from current project document memberships only", async () => {
-    const { tx } = mockPrisma();
-    tx.projectDocument.findMany.mockResolvedValue([
+    const { tx, prisma } = mockPrisma();
+    prisma.projectDocument.findMany.mockResolvedValue([
       {
         id: "membership_remaining",
         documentId: "doc_remaining"
@@ -2306,7 +2411,7 @@ describe("checklist service", () => {
       }
     });
 
-    expect(tx.projectDocument.findMany).toHaveBeenCalledWith({
+    expect(prisma.projectDocument.findMany).toHaveBeenCalledWith({
       where: {
         projectId: "project_123",
         userId: "user_123",
@@ -2378,7 +2483,7 @@ describe("checklist service", () => {
     }));
     const { tx, prisma } = mockPrisma();
     tx.checklistQuestion.findMany.mockResolvedValue(questions);
-    tx.projectDocument.findMany.mockResolvedValue(memberships);
+    prisma.projectDocument.findMany.mockResolvedValue(memberships);
     prisma.projectChecklistRun.findFirst.mockResolvedValue(buildProjectRunRecord({
       totalDocuments: 10,
       totalQuestions: 100,
@@ -2472,19 +2577,19 @@ describe("checklist service", () => {
   });
 
   it("rejects project checklist start for another user's project", async () => {
-    const { tx } = mockPrisma();
-    tx.project.findFirst.mockResolvedValue(null);
+    const { tx, prisma } = mockPrisma();
+    prisma.project.findFirst.mockResolvedValue(null);
 
     await expect(startProjectChecklistRun({ projectId: "project_456", userId: "user_123" })).rejects.toMatchObject({
       code: "NOT_FOUND"
     });
-    expect(tx.projectDocument.findMany).not.toHaveBeenCalled();
+    expect(prisma.projectDocument.findMany).not.toHaveBeenCalled();
     expect(tx.projectChecklistRun.create).not.toHaveBeenCalled();
   });
 
   it("returns a controlled conflict when a project has no member documents", async () => {
-    const { tx } = mockPrisma();
-    tx.projectDocument.findMany.mockResolvedValue([]);
+    const { tx, prisma } = mockPrisma();
+    prisma.projectDocument.findMany.mockResolvedValue([]);
 
     await expect(startProjectChecklistRun({ projectId: "project_123", userId: "user_123" })).rejects.toMatchObject({
       code: "CONFLICT",
@@ -2494,12 +2599,15 @@ describe("checklist service", () => {
   });
 
   it("blocks project checklist start until every member document is checklist ready", async () => {
-    const { tx } = mockPrisma();
-    getDocumentEmbeddingIndexingProgressMock.mockResolvedValueOnce({
-      totalChunkCount: 129,
-      unembeddedChunkCount: 1,
-      indexedChunkCount: 128
-    });
+    const { tx, prisma } = mockPrisma();
+    prisma.$queryRaw.mockResolvedValueOnce([
+      {
+        documentId: "doc_123",
+        status: "EXTRACTED",
+        totalChunkCount: 129,
+        unembeddedChunkCount: 1
+      }
+    ]);
 
     await expect(startProjectChecklistRun({ projectId: "project_123", userId: "user_123" })).rejects.toMatchObject({
       code: "CONFLICT",
@@ -2507,7 +2615,7 @@ describe("checklist service", () => {
       message: "Project checklist is available after all project documents finish extraction and indexing."
     });
 
-    expect(getOwnedDocumentMock).toHaveBeenCalledWith("doc_123", "user_123");
+    expect(getOwnedDocumentMock).not.toHaveBeenCalled();
     expect(tx.checklistTemplate.upsert).not.toHaveBeenCalled();
     expect(tx.projectChecklistRun.create).not.toHaveBeenCalled();
     expect(findRelevantDocumentChunksMock).not.toHaveBeenCalled();
@@ -2517,6 +2625,62 @@ describe("checklist service", () => {
 
   it("lists project checklist runs scoped to the owned project", async () => {
     const { prisma } = mockPrisma();
+    prisma.$queryRaw
+      .mockResolvedValueOnce([
+        {
+          id: "project_run_123",
+          projectId: "project_123",
+          userId: "user_123",
+          plannerJson: {},
+          templateId: "template_123",
+          templateKey: "contract_review_standard",
+          templateName: "Contract Review - Standard",
+          templateVersion: 1,
+          status: "RUNNING",
+          failureReason: null,
+          totalDocuments: 1,
+          completedDocuments: 0,
+          failedDocuments: 0,
+          totalQuestions: 1,
+          completedQuestions: 0,
+          verifiedFindingCount: 0,
+          missingEvidenceCount: 0,
+          citationSupportRate: null,
+          averageConfidence: null,
+          lockedAt: null,
+          startedAt: new Date("2026-06-29T12:00:00.000Z"),
+          completedAt: null,
+          failedAt: null,
+          createdAt: new Date("2026-06-29T12:00:00.000Z"),
+          updatedAt: new Date("2026-06-29T12:00:00.000Z")
+        }
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "project_run_document_123",
+          projectRunId: "project_run_123",
+          projectId: "project_123",
+          documentId: "doc_123",
+          documentFileName: "contract.pdf",
+          documentDisplayName: "Contract.pdf",
+          projectDocumentId: "membership_123",
+          documentRunId: null,
+          userId: "user_123",
+          status: "RUNNING_CHECKLIST",
+          failureReason: null,
+          totalQuestions: 1,
+          completedQuestions: 0,
+          verifiedFindingCount: 0,
+          missingEvidenceCount: 0,
+          citationSupportRate: null,
+          averageConfidence: null,
+          startedAt: new Date("2026-06-29T12:00:00.000Z"),
+          completedAt: null,
+          failedAt: null,
+          createdAt: new Date("2026-06-29T12:00:00.000Z"),
+          updatedAt: new Date("2026-06-29T12:00:00.000Z")
+        }
+      ]);
 
     await expect(listProjectChecklistRunsForProject({ projectId: "project_123", userId: "user_123" })).resolves.toEqual([
       expect.objectContaining({
@@ -2536,20 +2700,8 @@ describe("checklist service", () => {
         id: true
       }
     });
-    expect(prisma.projectChecklistRun.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: {
-        projectId: "project_123",
-        userId: "user_123",
-        project: {
-          userId: "user_123",
-          archivedAt: null
-        }
-      },
-      orderBy: {
-        createdAt: "desc"
-      },
-      take: 5
-    }));
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(prisma.projectChecklistRun.findMany).not.toHaveBeenCalled();
   });
 
   it("denies project checklist run listing for another user's project", async () => {
@@ -2562,6 +2714,7 @@ describe("checklist service", () => {
     await expect(listProjectChecklistRunsForProject({ projectId: "project_456", userId: "user_123" })).rejects.toMatchObject({
       code: "NOT_FOUND"
     });
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
     expect(prisma.projectChecklistRun.findMany).not.toHaveBeenCalled();
   });
 
@@ -2664,7 +2817,7 @@ describe("checklist service", () => {
         displayName: "Contract.pdf",
         documentType: "CONTRACT"
       },
-      matrixCells: [buildProjectMatrixCellRecord()]
+      matrixCells: [buildProjectMatrixCellRecord({ evidence: undefined })]
     };
     const { prisma } = mockPrisma({
       projectChecklistRun: {
@@ -2708,13 +2861,7 @@ describe("checklist service", () => {
               sourceFindingId: "finding_123",
               evidenceCount: 1,
               verifiedEvidenceCount: 1,
-              evidence: [
-                expect.objectContaining({
-                  id: "project_cell_evidence_1",
-                  projectDocumentId: "membership_123",
-                  chunkContentHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                })
-              ]
+              evidence: []
             }
           ]
         }
@@ -2756,10 +2903,7 @@ describe("checklist service", () => {
                   select: {
                     evidence: true
                   }
-                },
-                evidence: expect.objectContaining({
-                  take: PROJECT_MATRIX_CELL_EVIDENCE_PAGE_SIZE
-                })
+                }
               }),
               where: expect.objectContaining({
                 project: {
@@ -2818,7 +2962,7 @@ describe("checklist service", () => {
         _count: {
           evidence: 3
         },
-        evidence: (buildProjectMatrixCellRecord().evidence as Record<string, unknown>[]).slice(0, PROJECT_MATRIX_CELL_EVIDENCE_PAGE_SIZE)
+        evidence: undefined
       }))
     }));
     const { prisma } = mockPrisma({
@@ -2853,11 +2997,7 @@ describe("checklist service", () => {
     expect(matrix.rows[0]?.cells[0]).toMatchObject({
       evidenceCount: 3,
       verifiedEvidenceCount: 3,
-      evidence: expect.arrayContaining([
-        expect.objectContaining({
-          id: "project_cell_evidence_1"
-        })
-      ])
+      evidence: []
     });
     expect(prisma.projectChecklistRun.findFirst).toHaveBeenCalledTimes(1);
     expect(prisma.checklistQuestion.findMany).toHaveBeenCalledTimes(1);
@@ -2875,10 +3015,8 @@ describe("checklist service", () => {
         documents: expect.objectContaining({
           select: expect.objectContaining({
             matrixCells: expect.objectContaining({
-              select: expect.objectContaining({
-                evidence: expect.objectContaining({
-                  take: PROJECT_MATRIX_CELL_EVIDENCE_PAGE_SIZE
-                })
+              select: expect.not.objectContaining({
+                evidence: expect.anything()
               }),
               where: expect.objectContaining({
                 projectRun: expect.objectContaining({
@@ -4975,7 +5113,7 @@ describe("checklist service", () => {
       .find(isBatchFindingRequest);
     expect(findingBatchRequest).toBeDefined();
     expect(findingBatchRequest).toEqual(expect.objectContaining({
-      max_tokens: 900
+      max_tokens: 800
     }));
 
     const questions = getBatchSourcePackQuestions(findingBatchRequest);
@@ -5423,6 +5561,42 @@ describe("checklist service", () => {
     }));
   });
 
+  it("uses deterministic citation support for exact medium-risk at-risk findings", async () => {
+    const { tx } = mockPrisma();
+    mockFindingWithSupportedCitations({
+      answer: "This Agreement shall be governed by New York law.",
+      status: "AT_RISK",
+      riskLevel: "MEDIUM",
+      confidence: 0.94,
+      rationale: null,
+      citations: [
+        {
+          sourceIndex: 1,
+          quotedText: "This Agreement shall be governed by New York law."
+        }
+      ]
+    });
+
+    await expect(runDocumentChecklist({ runId: "run_123", userId: "user_123" })).resolves.toMatchObject({
+      id: "run_123"
+    });
+
+    const requests = mockMessagesCreate.mock.calls.map(([request]) => request);
+    expect(requests.find(isCitationSupportBatchRequest)).toBeUndefined();
+    expect(requests.find(isCitationSupportRequest)).toBeUndefined();
+    expect(tx.checklistFinding.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "AT_RISK",
+        riskLevel: "MEDIUM",
+        citationQuoteVerified: true,
+        evidenceMissing: false,
+        modelJson: expect.objectContaining({
+          citationSupportMode: "deterministic_verified"
+        })
+      })
+    }));
+  });
+
   it("persists full supporting paragraph citations without clamping verified evidence", async () => {
     const fullParagraph = [
       "THIS LETTER AGREEMENT SHALL BE INTERPRETED AND ENFORCED IN CONFORMITY WITH THE LAW OF THE STATE OF TEXAS,",
@@ -5793,6 +5967,12 @@ describe("checklist service", () => {
         status: "NEEDS_REVIEW",
         executionStatus: "FAILED",
         riskLevel: "UNKNOWN",
+        modelJson: expect.objectContaining({
+          failure: expect.objectContaining({
+            stage: "checklist_finding",
+            reason: "JSON_PARSE_FAILED"
+          })
+        }),
         citationQuoteVerified: false,
         evidenceMissing: true,
         qualityIssues: ["CHECKLIST_ITEM_FAILED"],
@@ -5816,6 +5996,11 @@ describe("checklist service", () => {
         status: "FAILED"
       })
     }));
+    const itemFindingRequest = mockMessagesCreate.mock.calls
+      .map(([request]) => request)
+      .find(isItemFindingRequest);
+    expect(itemFindingRequest).toBeDefined();
+    expectProviderCompatibleStructuredOutputSchema(itemFindingRequest);
   });
 
   it("persists an item-level failure when the model provider request fails", async () => {

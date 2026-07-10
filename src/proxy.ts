@@ -9,8 +9,10 @@ import {
   SUPABASE_REFRESH_TOKEN_COOKIE
 } from "@/lib/auth/session-cookies";
 import { signAppAuthSession, verifyAppAuthSession } from "@/lib/auth/app-session";
+import { isSupabaseAuthUnavailableError } from "@/lib/auth/supabase-errors";
 import {
   TRUSTED_AUTH_USER_EMAIL_HEADER,
+  TRUSTED_AUTH_USER_APP_METADATA_HEADER,
   TRUSTED_AUTH_USER_ID_HEADER,
   TRUSTED_AUTH_USER_NAME_HEADER,
   TRUSTED_AUTH_USER_SIGNED_AT_HEADER,
@@ -18,6 +20,7 @@ import {
   signTrustedAuthUser
 } from "@/lib/auth/trusted-auth-headers";
 import { getOptionalSupabasePublicConfig, getOptionalTrustedAuthHeaderSecret, type SupabasePublicConfig } from "@/lib/env";
+import { logServerError } from "@/lib/server/logger";
 
 const protectedPagePrefixes = ["/dashboard", "/upload", "/library", "/documents", "/matrix", "/settings"] as const;
 const protectedApiPrefixes = ["/api/documents", "/api/extract", "/api/projects", "/api/queue"] as const;
@@ -43,6 +46,16 @@ function unauthorizedApiResponse(): NextResponse {
   );
 }
 
+function authProviderUnavailableResponse(): NextResponse {
+  return NextResponse.json(
+    {
+      error: "Authentication provider is temporarily unavailable. Please try again.",
+      code: "INTERNAL_ERROR"
+    },
+    { status: 503 }
+  );
+}
+
 function redirectToSignIn(request: NextRequest): NextResponse {
   const url = request.nextUrl.clone();
   url.pathname = "/auth";
@@ -55,7 +68,15 @@ type ValidatedSupabaseUser = {
   id: string;
   email?: string;
   name?: string;
+  app_metadata?: Record<string, unknown>;
 };
+
+class SupabaseAuthProviderUnavailableError extends Error {
+  constructor() {
+    super("Supabase Auth provider is unavailable.");
+    this.name = "SupabaseAuthProviderUnavailableError";
+  }
+}
 
 function readMetadataString(metadata: unknown, keys: string[]): string | undefined {
   if (!metadata || typeof metadata !== "object") {
@@ -71,6 +92,12 @@ function readMetadataString(metadata: unknown, keys: string[]): string | undefin
   }
 
   return undefined;
+}
+
+function readMetadataRecord(metadata: unknown): Record<string, unknown> | undefined {
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : undefined;
 }
 
 function parseSupabaseUser(payload: unknown): ValidatedSupabaseUser | null {
@@ -89,26 +116,56 @@ function parseSupabaseUser(payload: unknown): ValidatedSupabaseUser | null {
   return {
     id,
     email: typeof email === "string" && email.trim().length > 0 ? email.trim() : undefined,
-    name: readMetadataString(record.user_metadata, ["name", "full_name", "display_name"])
+    name: readMetadataString(record.user_metadata, ["name", "full_name", "display_name"]),
+    app_metadata: readMetadataRecord(record.app_metadata)
   };
 }
 
-async function getValidSupabaseUser(config: SupabasePublicConfig, accessToken: string): Promise<ValidatedSupabaseUser | null> {
-  try {
-    const response = await fetch(`${config.url}/auth/v1/user`, {
-      headers: {
-        apikey: config.anonKey,
-        authorization: `Bearer ${accessToken}`
-      },
-      cache: "no-store"
-    });
+function isProviderUnavailableStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
 
-    if (!response.ok) {
-      return null;
+function throwAuthProviderUnavailable(error: unknown): never {
+  logServerError("Supabase auth provider unavailable during proxy auth refresh.", error);
+  throw new SupabaseAuthProviderUnavailableError();
+}
+
+async function fetchSupabaseAuth(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
+  try {
+    const response = await fetch(input, init);
+    if (isProviderUnavailableStatus(response.status)) {
+      throwAuthProviderUnavailable(new Error(`Supabase Auth responded with status ${response.status}.`));
     }
 
+    return response;
+  } catch (error) {
+    if (error instanceof SupabaseAuthProviderUnavailableError) {
+      throw error;
+    }
+
+    throwAuthProviderUnavailable(error);
+  }
+}
+
+async function getValidSupabaseUser(config: SupabasePublicConfig, accessToken: string): Promise<ValidatedSupabaseUser | null> {
+  const response = await fetchSupabaseAuth(`${config.url}/auth/v1/user`, {
+    headers: {
+      apikey: config.anonKey,
+      authorization: `Bearer ${accessToken}`
+    },
+    cache: "no-store"
+  });
+
+  if (!response.ok) {
+    return null;
+  }
+
+  try {
     return parseSupabaseUser(await response.json());
-  } catch {
+  } catch (error) {
+    if (isSupabaseAuthUnavailableError(error)) {
+      throwAuthProviderUnavailable(error);
+    }
     return null;
   }
 }
@@ -134,23 +191,23 @@ function isRefreshSessionPayload(payload: unknown): payload is {
 }
 
 async function refreshSupabaseSession(config: SupabasePublicConfig, refreshToken: string): Promise<RefreshSession | null> {
+  const response = await fetchSupabaseAuth(`${config.url}/auth/v1/token?grant_type=refresh_token`, {
+    method: "POST",
+    headers: {
+      apikey: config.anonKey,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({
+      refresh_token: refreshToken
+    }),
+    cache: "no-store"
+  });
+
+  if (!response.ok) {
+    return null;
+  }
+
   try {
-    const response = await fetch(`${config.url}/auth/v1/token?grant_type=refresh_token`, {
-      method: "POST",
-      headers: {
-        apikey: config.anonKey,
-        "content-type": "application/json"
-      },
-      body: JSON.stringify({
-        refresh_token: refreshToken
-      }),
-      cache: "no-store"
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
     const payload: unknown = await response.json();
     if (!isRefreshSessionPayload(payload)) {
       return null;
@@ -161,7 +218,10 @@ async function refreshSupabaseSession(config: SupabasePublicConfig, refreshToken
       refreshToken: payload.refresh_token,
       expiresIn: payload.expires_in
     };
-  } catch {
+  } catch (error) {
+    if (isSupabaseAuthUnavailableError(error)) {
+      throwAuthProviderUnavailable(error);
+    }
     return null;
   }
 }
@@ -211,6 +271,13 @@ async function forwardAuthenticatedUser(request: NextRequest, user: ValidatedSup
   } else {
     requestHeaders.delete(TRUSTED_AUTH_USER_NAME_HEADER);
   }
+
+  if (user.app_metadata) {
+    requestHeaders.set(TRUSTED_AUTH_USER_APP_METADATA_HEADER, JSON.stringify(user.app_metadata));
+  } else {
+    requestHeaders.delete(TRUSTED_AUTH_USER_APP_METADATA_HEADER);
+  }
+
   const signedAt = Date.now();
   requestHeaders.set(TRUSTED_AUTH_USER_SIGNED_AT_HEADER, signedAt.toString());
   requestHeaders.set(TRUSTED_AUTH_USER_SIGNATURE_HEADER, await signTrustedAuthUser(user, signingSecret, signedAt));
@@ -227,6 +294,7 @@ function stripTrustedAuthHeaders(request: NextRequest): NextResponse {
   requestHeaders.delete(TRUSTED_AUTH_USER_ID_HEADER);
   requestHeaders.delete(TRUSTED_AUTH_USER_EMAIL_HEADER);
   requestHeaders.delete(TRUSTED_AUTH_USER_NAME_HEADER);
+  requestHeaders.delete(TRUSTED_AUTH_USER_APP_METADATA_HEADER);
   requestHeaders.delete(TRUSTED_AUTH_USER_SIGNED_AT_HEADER);
   requestHeaders.delete(TRUSTED_AUTH_USER_SIGNATURE_HEADER);
 
@@ -280,7 +348,16 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
     }
   }
 
-  const refreshedResponse = await refreshAndForwardAuthenticatedUser(request, config, signingSecret);
+  let refreshedResponse: NextResponse | null;
+  try {
+    refreshedResponse = await refreshAndForwardAuthenticatedUser(request, config, signingSecret);
+  } catch (error) {
+    if (error instanceof SupabaseAuthProviderUnavailableError) {
+      return authProviderUnavailableResponse();
+    }
+
+    throw error;
+  }
   if (refreshedResponse) {
     return refreshedResponse;
   }

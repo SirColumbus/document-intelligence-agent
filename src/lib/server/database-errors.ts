@@ -7,9 +7,11 @@ const TRANSIENT_PRISMA_ERROR_CODES = new Set([
   "P2037"
 ]);
 
-const TRANSIENT_PRISMA_INITIALIZATION_MESSAGES = [
+const TRANSIENT_PRISMA_ERROR_MESSAGES = [
   "Can't reach database server",
   "Timed out fetching a new connection",
+  "max clients reached",
+  "EMAXCONNSESSION",
   "Error opening a TLS connection",
   "Connection terminated",
   "Connection refused",
@@ -37,8 +39,9 @@ function getErrorCode(error: Record<string, unknown>): string | null {
   return getStringProperty(error, "code") ?? getStringProperty(error, "errorCode");
 }
 
-function isTransientPrismaInitializationError(error: Record<string, unknown>): boolean {
-  if (getStringProperty(error, "name") !== "PrismaClientInitializationError") {
+function isTransientPrismaClientError(error: Record<string, unknown>): boolean {
+  const name = getStringProperty(error, "name");
+  if (!name?.startsWith("PrismaClient")) {
     return false;
   }
 
@@ -47,7 +50,7 @@ function isTransientPrismaInitializationError(error: Record<string, unknown>): b
     return false;
   }
 
-  return TRANSIENT_PRISMA_INITIALIZATION_MESSAGES.some((transientMessage) => message.includes(transientMessage));
+  return TRANSIENT_PRISMA_ERROR_MESSAGES.some((transientMessage) => message.includes(transientMessage));
 }
 
 export function isTransientDatabaseError(error: unknown): boolean {
@@ -60,7 +63,7 @@ export function isTransientDatabaseError(error: unknown): boolean {
     return true;
   }
 
-  return isTransientPrismaInitializationError(error);
+  return isTransientPrismaClientError(error);
 }
 
 function sleep(delayMs: number): Promise<void> {

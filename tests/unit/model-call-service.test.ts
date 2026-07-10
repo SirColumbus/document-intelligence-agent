@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Message } from "@anthropic-ai/sdk/resources/messages";
 import { AppError } from "@/lib/api-error";
-import { getEnv } from "@/lib/env";
+import { getEnv, getModelProviderIdForOperation, requireModelProviderConfig } from "@/lib/env";
 import { logServerError, logServerInfo } from "@/lib/server/logger";
 import { getPrisma } from "@/lib/server/prisma";
 import {
@@ -25,7 +25,19 @@ jest.mock("@anthropic-ai/sdk", () => ({
 }));
 
 jest.mock("@/lib/env", () => ({
-  getEnv: jest.fn()
+  getEnv: jest.fn(),
+  getModelProviderIdForOperation: jest.fn(() => "anthropic"),
+  requireAnthropicModelConfig: jest.fn(() => ({
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: undefined
+  })),
+  requireModelProviderConfig: jest.fn(() => ({
+    provider: "anthropic",
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: undefined
+  }))
 }));
 
 jest.mock("@/lib/server/logger", () => ({
@@ -38,6 +50,8 @@ jest.mock("@/lib/server/prisma", () => ({
 }));
 
 const getEnvMock = getEnv as jest.MockedFunction<typeof getEnv>;
+const getModelProviderIdForOperationMock = getModelProviderIdForOperation as jest.MockedFunction<typeof getModelProviderIdForOperation>;
+const requireModelProviderConfigMock = requireModelProviderConfig as jest.MockedFunction<typeof requireModelProviderConfig>;
 const getPrismaMock = getPrisma as jest.MockedFunction<typeof getPrisma>;
 const anthropicMock = Anthropic as jest.MockedClass<typeof Anthropic>;
 const logServerErrorMock = logServerError as jest.MockedFunction<typeof logServerError>;
@@ -157,6 +171,15 @@ beforeEach(() => {
     INNGEST_EVENT_KEY: "inngest-event",
     INNGEST_SIGNING_KEY: "inngest-signing"
   });
+  getModelProviderIdForOperationMock.mockReset();
+  getModelProviderIdForOperationMock.mockReturnValue("anthropic");
+  requireModelProviderConfigMock.mockReset();
+  requireModelProviderConfigMock.mockReturnValue({
+    provider: "anthropic",
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: undefined
+  });
 });
 
 describe("model-call-service", () => {
@@ -239,7 +262,7 @@ describe("model-call-service", () => {
     expect(JSON.stringify(onTelemetry.mock.calls)).not.toContain("Provider unavailable with raw details.");
     expect(JSON.stringify(onTelemetry.mock.calls)).not.toContain("Return JSON.");
     expect(logServerErrorMock).toHaveBeenCalledWith(
-      "Anthropic model provider request failed.",
+      "Model provider request failed.",
       expect.objectContaining({
         message: "Model provider request failed. Please retry document processing."
       }),
@@ -272,7 +295,7 @@ describe("model-call-service", () => {
       });
       expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
       expect(logServerInfoMock).toHaveBeenCalledWith(
-        "Anthropic model provider returned a retryable failure; retrying after delay.",
+        "Model provider returned a retryable failure; retrying after delay.",
         expect.objectContaining({
           provider: "anthropic",
           operation: "structured_extraction",
@@ -312,7 +335,7 @@ describe("model-call-service", () => {
       await resultPromise;
       expect(mockMessagesCreate).toHaveBeenCalledTimes(4);
       expect(logServerErrorMock).toHaveBeenCalledWith(
-        "Anthropic model provider request failed.",
+        "Model provider request failed.",
         expect.objectContaining({
           message: "Model provider is rate-limited. Please retry document processing."
         }),
@@ -366,7 +389,7 @@ describe("model-call-service", () => {
       status: 504
     } satisfies Partial<AppError>);
     expect(logServerErrorMock).toHaveBeenCalledWith(
-      "Anthropic model provider request failed.",
+      "Model provider request failed.",
       expect.objectContaining({
         message: "Model provider timed out. Please retry document processing."
       }),
@@ -423,6 +446,117 @@ describe("model-call-service", () => {
         })
       ]
     });
+    expect(logServerErrorMock).not.toHaveBeenCalled();
+  });
+
+  it("routes configured operations to GLM through the OpenAI-compatible API", async () => {
+    const onTelemetry = jest.fn();
+    getModelProviderIdForOperationMock.mockReturnValue("glm");
+    requireModelProviderConfigMock.mockReturnValue({
+      provider: "glm",
+      apiKey: "glm-key",
+      model: "glm-4.7-flash",
+      endpoint: "https://api.z.ai/api/paas/v4",
+      maxUsdPerCall: 0.01
+    });
+    const globalWithFetch = global as typeof globalThis & { fetch?: typeof fetch };
+    const originalFetch = globalWithFetch.fetch;
+    const fetchMock = jest.fn();
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+      model: "glm-4.7-flash",
+      choices: [
+        {
+          message: {
+            content: "{\"ok\":true}"
+          },
+          finish_reason: "stop"
+        }
+      ],
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        prompt_tokens_details: {
+          cached_tokens: 2
+        },
+        total_tokens: 15
+      }
+      })
+    } satisfies Pick<Response, "ok" | "status" | "headers" | "json">);
+    globalWithFetch.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      const response = await createAnthropicMessage({
+        ...modelRequest(),
+        operation: "document_type_detection",
+        onTelemetry,
+        params: {
+          ...modelRequest().params,
+          model: "glm-4.7-flash"
+        }
+      });
+
+      expect(getAnthropicMessageText(response)).toBe("{\"ok\":true}");
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://api.z.ai/api/paas/v4/chat/completions",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({
+            authorization: "Bearer glm-key"
+          })
+        })
+      );
+      const requestInit = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+      const body = typeof requestInit?.body === "string" ? JSON.parse(requestInit.body) as Record<string, unknown> : {};
+      expect(body).toMatchObject({
+        model: "glm-4.7-flash",
+        stream: false,
+        do_sample: false,
+        response_format: {
+          type: "json_object"
+        },
+        thinking: {
+          type: "disabled"
+        }
+      });
+      expect(onTelemetry).toHaveBeenCalledWith(expect.objectContaining({
+        provider: "glm",
+        operation: "document_type_detection",
+        model: "glm-4.7-flash",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadInputTokens: 2,
+        estimatedCostUsd: 0,
+        status: "completed"
+      }));
+      expect(mockMessagesCreate).not.toHaveBeenCalled();
+    } finally {
+      if (originalFetch) {
+        globalWithFetch.fetch = originalFetch;
+      } else {
+        Reflect.deleteProperty(globalWithFetch, "fetch");
+      }
+    }
+  });
+
+  it("blocks configured over-budget calls before contacting the provider", async () => {
+    requireModelProviderConfigMock.mockReturnValue({
+      provider: "anthropic",
+      apiKey: "anthropic-key",
+      model: "claude-sonnet-4-6",
+      maxUsdPerCall: 0.000001
+    });
+
+    await expect(createAnthropicMessage(modelRequest())).rejects.toMatchObject({
+      message: "Model provider call blocked by configured spend cap.",
+      code: "PROCESSING_FAILED",
+      status: 402
+    } satisfies Partial<AppError>);
+
+    expect(mockMessagesCreate).not.toHaveBeenCalled();
     expect(logServerErrorMock).not.toHaveBeenCalled();
   });
 });

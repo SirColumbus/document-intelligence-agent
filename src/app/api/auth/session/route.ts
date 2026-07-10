@@ -12,7 +12,7 @@ import {
   SUPABASE_REFRESH_TOKEN_COOKIE
 } from "@/lib/auth/session-cookies";
 import { signAppAuthSession, type AppAuthSessionUser } from "@/lib/auth/app-session";
-import { isSupabaseAuthUnavailableError } from "@/lib/auth/supabase-errors";
+import { isSupabaseAuthNonRetryableNetworkError, isSupabaseAuthUnavailableError } from "@/lib/auth/supabase-errors";
 import { AppError, authNotConfigured, authProviderUnavailable, badRequest, toApiError, unauthorized } from "@/lib/api-error";
 import { getOptionalSupabasePublicConfig, getOptionalTrustedAuthHeaderSecret } from "@/lib/env";
 import { logServerError } from "@/lib/server/logger";
@@ -22,6 +22,7 @@ export const dynamic = "force-dynamic";
 type SupabaseSessionSyncUser = {
   id: string;
   email?: string;
+  app_metadata?: unknown;
   user_metadata?: unknown;
 };
 type SupabaseGetUserResult = {
@@ -69,11 +70,18 @@ function readMetadataString(metadata: unknown, keys: string[]): string | undefin
   return undefined;
 }
 
-function toAppAuthSessionUser(user: { id: string; email?: string; user_metadata?: unknown }): AppAuthSessionUser {
+function readMetadataRecord(metadata: unknown): Record<string, unknown> | undefined {
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : undefined;
+}
+
+function toAppAuthSessionUser(user: { id: string; email?: string; app_metadata?: unknown; user_metadata?: unknown }): AppAuthSessionUser {
   return {
     id: user.id,
     email: user.email,
-    name: readMetadataString(user.user_metadata, ["name", "full_name", "display_name"])
+    name: readMetadataString(user.user_metadata, ["name", "full_name", "display_name"]),
+    app_metadata: readMetadataRecord(user.app_metadata)
   };
 }
 
@@ -105,8 +113,14 @@ async function getSupabaseUserForSessionSync(
       }
 
       unavailableError = result.error;
+      if (isSupabaseAuthNonRetryableNetworkError(result.error)) {
+        break;
+      }
     } catch (error) {
       unavailableError = error;
+      if (isSupabaseAuthNonRetryableNetworkError(error)) {
+        break;
+      }
     }
   }
 

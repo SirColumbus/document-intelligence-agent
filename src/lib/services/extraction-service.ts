@@ -1,8 +1,12 @@
 import type { DocumentType } from "@prisma/client";
 import { z } from "zod";
 import { DOCUMENT_TYPE_PROMPT_LIMIT, STRUCTURED_EXTRACTION_PROMPT_LIMIT } from "@/lib/constants";
-import { getEnv } from "@/lib/env";
-import { createAnthropicMessage, getAnthropicMessageText } from "@/lib/services/model-call-service";
+import {
+  createAnthropicMessage,
+  getAnthropicMessageText,
+  getConfiguredModelName,
+  type AnthropicModelCallTelemetry
+} from "@/lib/services/model-call-service";
 import type { ExtractionJsonObject, ExtractionJsonValue } from "@/types/extraction";
 
 type ExtractableDocumentType = Exclude<DocumentType, "UNKNOWN">;
@@ -10,12 +14,14 @@ type ExtractableDocumentType = Exclude<DocumentType, "UNKNOWN">;
 export type ExtractionInput = {
   rawText: string;
   documentTypeHint: DocumentType;
+  onTelemetry?: (telemetry: AnthropicModelCallTelemetry) => void | Promise<void>;
 };
 
 export type StructuredExtractionInput = {
   rawText: string;
   documentType: DocumentType;
   documentTypeHint?: DocumentType;
+  onTelemetry?: (telemetry: AnthropicModelCallTelemetry) => void | Promise<void>;
 };
 
 export type ExtractionDraft = {
@@ -389,12 +395,15 @@ function parseClaudeJson(text: string): unknown {
   }
 }
 
-async function askClaudeForJson(prompt: string): Promise<unknown> {
-  const env = getEnv();
+async function askClaudeForJson(
+  prompt: string,
+  onTelemetry?: (telemetry: AnthropicModelCallTelemetry) => void | Promise<void>
+): Promise<unknown> {
   const response = await createAnthropicMessage({
     operation: "structured_extraction",
+    onTelemetry,
     params: {
-      model: env.ANTHROPIC_MODEL,
+      model: getConfiguredModelName("structured_extraction"),
       max_tokens: 4096,
       temperature: 0,
       messages: [
@@ -409,12 +418,16 @@ async function askClaudeForJson(prompt: string): Promise<unknown> {
   return parseClaudeJson(getAnthropicMessageText(response));
 }
 
-async function askClaudeForValidatedJson<T>(prompt: string, schema: z.ZodType<T>): Promise<T> {
+async function askClaudeForValidatedJson<T>(
+  prompt: string,
+  schema: z.ZodType<T>,
+  onTelemetry?: (telemetry: AnthropicModelCallTelemetry) => void | Promise<void>
+): Promise<T> {
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return schema.parse(await askClaudeForJson(prompt));
+      return schema.parse(await askClaudeForJson(prompt, onTelemetry));
     } catch (error) {
       if (!(error instanceof StructuredExtractionModelOutputError) && !(error instanceof z.ZodError)) {
         throw error;
@@ -481,11 +494,11 @@ export async function detectDocumentTypeFromText(input: ExtractionInput): Promis
   ].join("\n\n");
 
   try {
-    const env = getEnv();
     const response = await createAnthropicMessage({
       operation: "document_type_detection",
+      onTelemetry: input.onTelemetry,
       params: {
-        model: env.ANTHROPIC_MODEL,
+        model: getConfiguredModelName("document_type_detection"),
         max_tokens: 4096,
         temperature: 0,
         messages: [
@@ -555,7 +568,11 @@ export async function extractStructuredFieldsForDocumentType(input: StructuredEx
   }
 
   try {
-    const response = await askClaudeForValidatedJson(buildExtractionPrompt(documentType, input.rawText), extractionResponseSchema);
+    const response = await askClaudeForValidatedJson(
+      buildExtractionPrompt(documentType, input.rawText),
+      extractionResponseSchema,
+      input.onTelemetry
+    );
     const normalizedFields = normalizeJsonObject(response.fields, fieldDefaults[documentType]);
     const fields = validateFields(documentType, normalizedFields);
     const fieldCoverage = calculateFieldCoverage(fields);
@@ -587,6 +604,7 @@ export async function extractStructuredFields(input: ExtractionInput): Promise<E
   return extractStructuredFieldsForDocumentType({
     rawText: input.rawText,
     documentType,
-    documentTypeHint: input.documentTypeHint
+    documentTypeHint: input.documentTypeHint,
+    onTelemetry: input.onTelemetry
   });
 }

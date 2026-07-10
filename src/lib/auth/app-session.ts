@@ -7,10 +7,11 @@ type AppAuthSessionPayload = {
   id: string;
   email?: string;
   name?: string;
+  app_metadata?: Record<string, unknown>;
   expiresAt: number;
 };
 
-export type AppAuthSessionUser = Pick<TrustedAuthUser, "id" | "email" | "name">;
+export type AppAuthSessionUser = Pick<TrustedAuthUser, "id" | "email" | "name" | "app_metadata">;
 
 function encodeBase64Url(value: string): string {
   const bytes = new TextEncoder().encode(value);
@@ -90,6 +91,9 @@ function parsePayload(value: unknown): AppAuthSessionPayload | null {
     id: candidate.id,
     email: typeof candidate.email === "string" && candidate.email.trim().length > 0 ? candidate.email.trim() : undefined,
     name: typeof candidate.name === "string" && candidate.name.trim().length > 0 ? candidate.name.trim() : undefined,
+    app_metadata: candidate.app_metadata && typeof candidate.app_metadata === "object" && !Array.isArray(candidate.app_metadata)
+      ? candidate.app_metadata as Record<string, unknown>
+      : undefined,
     expiresAt
   };
 }
@@ -105,6 +109,7 @@ export async function signAppAuthSession(user: AppAuthSessionUser, secret: strin
     id: user.id,
     email: user.email,
     name: user.name,
+    app_metadata: user.app_metadata,
     expiresAt: Date.now() + maxAgeSeconds * 1000
   };
   const encodedPayload = encodeBase64Url(JSON.stringify(payload));
@@ -150,6 +155,7 @@ export async function verifyAppAuthSession(value: string, secret: string): Promi
   return {
     id: payload.id,
     email: payload.email,
-    name: payload.name
+    name: payload.name,
+    ...(payload.app_metadata ? { app_metadata: payload.app_metadata } : {})
   };
 }

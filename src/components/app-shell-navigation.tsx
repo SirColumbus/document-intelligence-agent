@@ -121,7 +121,6 @@ function NavigationLink({
     <Link
       key={item.id}
       href={item.href}
-      prefetch={false}
       onFocus={() => onPrefetch(item.href)}
       onPointerDown={() => onPrefetch(item.href)}
       onPointerEnter={() => onPrefetch(item.href)}

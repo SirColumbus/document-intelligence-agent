@@ -1,13 +1,19 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { Message, MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
+import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
+import { z } from "zod";
 import { AppError } from "@/lib/api-error";
-import { getEnv } from "@/lib/env";
+import {
+  getModelProviderIdForOperation,
+  requireAnthropicModelConfig,
+  requireModelProviderConfig,
+  type ModelProviderConfig,
+  type ModelProviderId
+} from "@/lib/env";
 import { logServerError, logServerInfo } from "@/lib/server/logger";
 import { ANTHROPIC_MODEL_CONCURRENCY_LIMIT as ANTHROPIC_MODEL_CONCURRENCY_LIMIT_VALUE } from "@/lib/services/processing/checklist-concurrency-policy";
 
 export { ANTHROPIC_MODEL_CONCURRENCY_LIMIT } from "@/lib/services/processing/checklist-concurrency-policy";
 
-export type ModelProviderId = "anthropic";
 export type AnthropicModelOperation =
   | "document_type_detection"
   | "structured_extraction"
@@ -16,6 +22,18 @@ export type AnthropicModelOperation =
   | "citation_support"
   | "citation_support_batch"
   | "document_question_answer";
+
+export type ModelMessageContentBlock = {
+  type: string;
+  text?: string;
+};
+
+export type ModelMessage = {
+  model: string;
+  type?: string;
+  content: ModelMessageContentBlock[];
+  usage?: unknown;
+};
 
 type AnthropicModelCallInput = {
   operation: AnthropicModelOperation;
@@ -46,12 +64,56 @@ export type AnthropicModelCallTelemetry = {
   providerStatus: number | null;
 };
 
-type AnthropicModelPricing = {
+type ModelPricing = {
   inputUsdPerMillionTokens: number;
   outputUsdPerMillionTokens: number;
   cacheCreationUsdPerMillionTokens: number;
   cacheReadUsdPerMillionTokens: number;
 };
+
+type UsageTelemetry = Pick<
+  AnthropicModelCallTelemetry,
+  "inputTokens" | "outputTokens" | "cacheCreationInputTokens" | "cacheReadInputTokens" | "estimatedCostUsd"
+>;
+
+type GlmChatCompletionRequest = {
+  model: string;
+  messages: Array<{
+    role: "system" | "user" | "assistant";
+    content: string;
+  }>;
+  stream: false;
+  do_sample?: boolean;
+  temperature?: number;
+  max_tokens?: number;
+  response_format?: {
+    type: "json_object";
+  };
+  thinking?: {
+    type: "disabled";
+  };
+};
+
+const glmUsageSchema = z.object({
+  prompt_tokens: z.number().finite().nonnegative().optional(),
+  completion_tokens: z.number().finite().nonnegative().optional(),
+  prompt_tokens_details: z.object({
+    cached_tokens: z.number().finite().nonnegative().optional()
+  }).optional(),
+  total_tokens: z.number().finite().nonnegative().optional()
+}).passthrough();
+
+const glmChatCompletionSchema = z.object({
+  id: z.string().optional(),
+  model: z.string().optional(),
+  choices: z.array(z.object({
+    message: z.object({
+      content: z.string().nullable().optional()
+    }).passthrough(),
+    finish_reason: z.string().nullable().optional()
+  }).passthrough()).min(1),
+  usage: glmUsageSchema.optional()
+}).passthrough();
 
 export const ANTHROPIC_MODEL_REQUEST_TIMEOUT_MS = 60_000;
 export const ANTHROPIC_MODEL_RATE_LIMIT_RETRY_ATTEMPTS = 3;
@@ -91,7 +153,94 @@ const ANTHROPIC_MODEL_PRICING_BY_FAMILY = {
     cacheCreationUsdPerMillionTokens: 1.25,
     cacheReadUsdPerMillionTokens: 0.1
   }
-} as const satisfies Record<string, AnthropicModelPricing>;
+} as const satisfies Record<string, ModelPricing>;
+
+const GLM_MODEL_PRICING_BY_MODEL = {
+  "glm-5.2": {
+    inputUsdPerMillionTokens: 1.4,
+    outputUsdPerMillionTokens: 4.4,
+    cacheCreationUsdPerMillionTokens: 1.4,
+    cacheReadUsdPerMillionTokens: 0.26
+  },
+  "glm-5.1": {
+    inputUsdPerMillionTokens: 1.4,
+    outputUsdPerMillionTokens: 4.4,
+    cacheCreationUsdPerMillionTokens: 1.4,
+    cacheReadUsdPerMillionTokens: 0.26
+  },
+  "glm-5": {
+    inputUsdPerMillionTokens: 1,
+    outputUsdPerMillionTokens: 3.2,
+    cacheCreationUsdPerMillionTokens: 1,
+    cacheReadUsdPerMillionTokens: 0.2
+  },
+  "glm-5-turbo": {
+    inputUsdPerMillionTokens: 1.2,
+    outputUsdPerMillionTokens: 4,
+    cacheCreationUsdPerMillionTokens: 1.2,
+    cacheReadUsdPerMillionTokens: 0.24
+  },
+  "glm-4.7": {
+    inputUsdPerMillionTokens: 0.6,
+    outputUsdPerMillionTokens: 2.2,
+    cacheCreationUsdPerMillionTokens: 0.6,
+    cacheReadUsdPerMillionTokens: 0.11
+  },
+  "glm-4.7-flashx": {
+    inputUsdPerMillionTokens: 0.07,
+    outputUsdPerMillionTokens: 0.4,
+    cacheCreationUsdPerMillionTokens: 0.07,
+    cacheReadUsdPerMillionTokens: 0.01
+  },
+  "glm-4.7-flash": {
+    inputUsdPerMillionTokens: 0,
+    outputUsdPerMillionTokens: 0,
+    cacheCreationUsdPerMillionTokens: 0,
+    cacheReadUsdPerMillionTokens: 0
+  },
+  "glm-4.6": {
+    inputUsdPerMillionTokens: 0.6,
+    outputUsdPerMillionTokens: 2.2,
+    cacheCreationUsdPerMillionTokens: 0.6,
+    cacheReadUsdPerMillionTokens: 0.11
+  },
+  "glm-4.5": {
+    inputUsdPerMillionTokens: 0.6,
+    outputUsdPerMillionTokens: 2.2,
+    cacheCreationUsdPerMillionTokens: 0.6,
+    cacheReadUsdPerMillionTokens: 0.11
+  },
+  "glm-4.5-x": {
+    inputUsdPerMillionTokens: 2.2,
+    outputUsdPerMillionTokens: 8.9,
+    cacheCreationUsdPerMillionTokens: 2.2,
+    cacheReadUsdPerMillionTokens: 0.45
+  },
+  "glm-4.5-air": {
+    inputUsdPerMillionTokens: 0.2,
+    outputUsdPerMillionTokens: 1.1,
+    cacheCreationUsdPerMillionTokens: 0.2,
+    cacheReadUsdPerMillionTokens: 0.03
+  },
+  "glm-4.5-airx": {
+    inputUsdPerMillionTokens: 1.1,
+    outputUsdPerMillionTokens: 4.5,
+    cacheCreationUsdPerMillionTokens: 1.1,
+    cacheReadUsdPerMillionTokens: 0.22
+  },
+  "glm-4.5-flash": {
+    inputUsdPerMillionTokens: 0,
+    outputUsdPerMillionTokens: 0,
+    cacheCreationUsdPerMillionTokens: 0,
+    cacheReadUsdPerMillionTokens: 0
+  },
+  "glm-4-32b-0414-128k": {
+    inputUsdPerMillionTokens: 0.1,
+    outputUsdPerMillionTokens: 0.1,
+    cacheCreationUsdPerMillionTokens: 0.1,
+    cacheReadUsdPerMillionTokens: 0.1
+  }
+} as const satisfies Record<string, ModelPricing>;
 
 export class ModelProviderBackpressureError extends AppError {
   readonly provider: ModelProviderId;
@@ -116,6 +265,29 @@ export class ModelProviderBackpressureError extends AppError {
     this.providerStatus = input.providerStatus;
     this.retryAfterMs = input.retryAfterMs;
     this.retryCount = input.retryCount;
+  }
+}
+
+export class ModelProviderSpendCapError extends AppError {
+  readonly provider: ModelProviderId;
+  readonly operation: AnthropicModelOperation;
+  readonly model: string;
+  readonly maxUsdPerCall: number;
+  readonly estimatedMaxUsd: number | null;
+
+  constructor(input: {
+    provider: ModelProviderId;
+    operation: AnthropicModelOperation;
+    model: string;
+    maxUsdPerCall: number;
+    estimatedMaxUsd: number | null;
+  }) {
+    super("Model provider call blocked by configured spend cap.", "PROCESSING_FAILED", 402);
+    this.provider = input.provider;
+    this.operation = input.operation;
+    this.model = input.model;
+    this.maxUsdPerCall = input.maxUsdPerCall;
+    this.estimatedMaxUsd = input.estimatedMaxUsd;
   }
 }
 
@@ -243,7 +415,7 @@ function normalizeTokenCount(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
 }
 
-function getAnthropicModelPricing(model: string): AnthropicModelPricing | null {
+function getAnthropicModelPricing(model: string): ModelPricing | null {
   const normalizedModel = model.toLowerCase();
 
   if (normalizedModel.includes("fable-5") || normalizedModel.includes("fable5")) {
@@ -269,7 +441,16 @@ function getAnthropicModelPricing(model: string): AnthropicModelPricing | null {
   return null;
 }
 
-function estimateAnthropicModelCostUsd(input: {
+function getGlmModelPricing(model: string): ModelPricing | null {
+  return GLM_MODEL_PRICING_BY_MODEL[model.toLowerCase() as keyof typeof GLM_MODEL_PRICING_BY_MODEL] ?? null;
+}
+
+function getModelPricing(provider: ModelProviderId, model: string): ModelPricing | null {
+  return provider === "glm" ? getGlmModelPricing(model) : getAnthropicModelPricing(model);
+}
+
+function estimateModelCostUsd(input: {
+  provider: ModelProviderId;
   model: string;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -285,25 +466,25 @@ function estimateAnthropicModelCostUsd(input: {
     return null;
   }
 
-  const pricing = getAnthropicModelPricing(input.model);
+  const pricing = getModelPricing(input.provider, input.model);
   if (!pricing) {
     return null;
   }
 
+  const cacheReadTokens = input.cacheReadInputTokens ?? 0;
+  const cacheCreationTokens = input.cacheCreationInputTokens ?? 0;
+  const regularInputTokens = Math.max((input.inputTokens ?? 0) - cacheReadTokens - cacheCreationTokens, 0);
   const costUsd = (
-    ((input.inputTokens ?? 0) * pricing.inputUsdPerMillionTokens) +
+    (regularInputTokens * pricing.inputUsdPerMillionTokens) +
     ((input.outputTokens ?? 0) * pricing.outputUsdPerMillionTokens) +
-    ((input.cacheCreationInputTokens ?? 0) * pricing.cacheCreationUsdPerMillionTokens) +
-    ((input.cacheReadInputTokens ?? 0) * pricing.cacheReadUsdPerMillionTokens)
+    (cacheCreationTokens * pricing.cacheCreationUsdPerMillionTokens) +
+    (cacheReadTokens * pricing.cacheReadUsdPerMillionTokens)
   ) / 1_000_000;
 
   return Number(costUsd.toFixed(8));
 }
 
-function getAnthropicUsageTelemetry(message: Message, model: string): Pick<
-  AnthropicModelCallTelemetry,
-  "inputTokens" | "outputTokens" | "cacheCreationInputTokens" | "cacheReadInputTokens" | "estimatedCostUsd"
-> {
+function getAnthropicUsageTelemetry(message: ModelMessage, model: string): UsageTelemetry {
   const usage: Record<string, unknown> = isRecord(message.usage) ? message.usage : {};
   const inputTokens = normalizeTokenCount(typeof usage.input_tokens === "number" ? usage.input_tokens : null);
   const outputTokens = normalizeTokenCount(typeof usage.output_tokens === "number" ? usage.output_tokens : null);
@@ -319,7 +500,8 @@ function getAnthropicUsageTelemetry(message: Message, model: string): Pick<
     outputTokens,
     cacheCreationInputTokens,
     cacheReadInputTokens,
-    estimatedCostUsd: estimateAnthropicModelCostUsd({
+    estimatedCostUsd: estimateModelCostUsd({
+      provider: "anthropic",
       model,
       inputTokens,
       outputTokens,
@@ -329,10 +511,29 @@ function getAnthropicUsageTelemetry(message: Message, model: string): Pick<
   };
 }
 
-function emptyAnthropicUsageTelemetry(): Pick<
-  AnthropicModelCallTelemetry,
-  "inputTokens" | "outputTokens" | "cacheCreationInputTokens" | "cacheReadInputTokens" | "estimatedCostUsd"
-> {
+function getGlmUsageTelemetry(usage: z.infer<typeof glmUsageSchema> | undefined, model: string): UsageTelemetry {
+  const inputTokens = normalizeTokenCount(usage?.prompt_tokens ?? null);
+  const outputTokens = normalizeTokenCount(usage?.completion_tokens ?? null);
+  const cacheReadInputTokens = normalizeTokenCount(usage?.prompt_tokens_details?.cached_tokens ?? null);
+  const cacheCreationInputTokens = null;
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheCreationInputTokens,
+    cacheReadInputTokens,
+    estimatedCostUsd: estimateModelCostUsd({
+      provider: "glm",
+      model,
+      inputTokens,
+      outputTokens,
+      cacheCreationInputTokens,
+      cacheReadInputTokens
+    })
+  };
+}
+
+function emptyModelUsageTelemetry(): UsageTelemetry {
   return {
     inputTokens: null,
     outputTokens: null,
@@ -342,7 +543,7 @@ function emptyAnthropicUsageTelemetry(): Pick<
   };
 }
 
-function isAnthropicRateLimitError(error: unknown): boolean {
+function isRateLimitError(error: unknown): boolean {
   return getErrorStatus(error) === 429 || getErrorType(error) === "rate_limit_error";
 }
 
@@ -350,11 +551,19 @@ export function isModelProviderBackpressureError(error: unknown): error is Model
   return error instanceof ModelProviderBackpressureError;
 }
 
-function isAnthropicTimeoutError(error: unknown): boolean {
-  return getErrorType(error) === "timeout_error" || getErrorName(error) === "APIConnectionTimeoutError";
+export function isModelProviderSpendCapError(error: unknown): error is ModelProviderSpendCapError {
+  return error instanceof ModelProviderSpendCapError;
 }
 
-function isRetryableAnthropicError(error: unknown): boolean {
+export function isModelProviderControlError(error: unknown): error is ModelProviderBackpressureError | ModelProviderSpendCapError {
+  return isModelProviderBackpressureError(error) || isModelProviderSpendCapError(error);
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return getErrorType(error) === "timeout_error" || getErrorName(error) === "APIConnectionTimeoutError" || getErrorName(error) === "AbortError";
+}
+
+function isRetryableProviderError(error: unknown): boolean {
   const status = getErrorStatus(error);
   if (status !== null) {
     return status === 408 || status === 409 || status === 429 || status >= 500;
@@ -363,16 +572,16 @@ function isRetryableAnthropicError(error: unknown): boolean {
   return getErrorName(error) === "APIConnectionError";
 }
 
-function safeProviderError(error: unknown): AppError {
-  if (isAnthropicTimeoutError(error)) {
+function safeProviderError(error: unknown, provider: ModelProviderId, operation: AnthropicModelOperation, model: string): AppError {
+  if (isTimeoutError(error)) {
     return new AppError("Model provider timed out. Please retry document processing.", "PROCESSING_FAILED", 504);
   }
 
-  if (isAnthropicRateLimitError(error)) {
+  if (isRateLimitError(error)) {
     return new ModelProviderBackpressureError({
-      provider: "anthropic",
-      operation: "structured_extraction",
-      model: "unknown",
+      provider,
+      operation,
+      model,
       providerStatus: getErrorStatus(error),
       retryAfterMs: parseRetryAfterMs(getRetryAfterHeader(error)),
       retryCount: ANTHROPIC_MODEL_RATE_LIMIT_RETRY_ATTEMPTS
@@ -383,7 +592,7 @@ function safeProviderError(error: unknown): AppError {
 }
 
 function safeAppModelProviderError(error: AppError): AppError {
-  if (error instanceof ModelProviderBackpressureError) {
+  if (error instanceof ModelProviderBackpressureError || error instanceof ModelProviderSpendCapError) {
     return error;
   }
 
@@ -398,15 +607,17 @@ function safeAppModelProviderError(error: AppError): AppError {
   );
 }
 
-function logAnthropicModelProviderFailure(
+function logModelProviderFailure(
   input: AnthropicModelCallInput,
+  provider: ModelProviderId,
+  model: string,
   error: AppError,
   status: number | null
 ): void {
-  logServerError("Anthropic model provider request failed.", error, {
-    provider: "anthropic",
+  logServerError("Model provider request failed.", error, {
+    provider,
     operation: input.operation,
-    model: input.params.model,
+    model,
     status
   });
 }
@@ -415,19 +626,178 @@ function getRetryAfterHeader(error: unknown): string | null {
   return getErrorHeaders(error)?.get("retry-after") ?? null;
 }
 
-function createAnthropicClient(): Anthropic {
-  const env = getEnv();
-  return new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+function createAnthropicClient(config: Extract<ModelProviderConfig, { provider: "anthropic" }>): Anthropic {
+  return new Anthropic({ apiKey: config.apiKey });
 }
 
-async function createAnthropicMessageAttempt(input: AnthropicModelCallInput): Promise<Message> {
-  return createAnthropicClient().messages.create(input.params, {
+export function getConfiguredModelName(operation: AnthropicModelOperation): string {
+  return requireModelProviderConfig(getModelProviderIdForOperation(operation)).model;
+}
+
+async function createAnthropicMessageAttempt(
+  input: AnthropicModelCallInput,
+  config: Extract<ModelProviderConfig, { provider: "anthropic" }>
+): Promise<ModelMessage> {
+  return createAnthropicClient(config).messages.create(input.params, {
     maxRetries: 0,
     timeout: ANTHROPIC_MODEL_REQUEST_TIMEOUT_MS
   });
 }
 
-async function emitAnthropicModelCallTelemetry(
+function flattenAnthropicContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+
+  if (!Array.isArray(content)) {
+    return "";
+  }
+
+  return content.flatMap((block) => {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+      return [block.text];
+    }
+
+    return [];
+  }).join("\n");
+}
+
+function buildGlmRequest(input: AnthropicModelCallInput, model: string): GlmChatCompletionRequest {
+  const systemMessages = Array.isArray(input.params.system)
+    ? input.params.system.map((item) => flattenAnthropicContent(item)).filter((content) => content.length > 0)
+    : typeof input.params.system === "string"
+      ? [input.params.system]
+      : [];
+  const messages: GlmChatCompletionRequest["messages"] = [
+    ...systemMessages.map((content) => ({ role: "system" as const, content })),
+    ...input.params.messages.flatMap((message) => {
+      const content = flattenAnthropicContent(message.content);
+      if (content.length === 0 || (message.role !== "user" && message.role !== "assistant")) {
+        return [];
+      }
+
+      return [{
+        role: message.role,
+        content
+      }];
+    })
+  ];
+
+  return {
+    model,
+    messages,
+    stream: false,
+    ...(typeof input.params.temperature === "number" ? { temperature: Math.max(Math.min(input.params.temperature, 1), 0) } : {}),
+    ...(typeof input.params.max_tokens === "number" ? { max_tokens: input.params.max_tokens } : {}),
+    ...(input.params.temperature === 0 ? { do_sample: false } : {}),
+    response_format: {
+      type: "json_object"
+    },
+    thinking: {
+      type: "disabled"
+    }
+  };
+}
+
+function getRequestTextLengthUpperBound(input: AnthropicModelCallInput): number {
+  const request = buildGlmRequest(input, input.params.model);
+  return request.messages.reduce((total, message) => total + message.content.length, 0);
+}
+
+function estimateMaxRequestCostUsd(input: AnthropicModelCallInput, provider: ModelProviderId, model: string): number | null {
+  const pricing = getModelPricing(provider, model);
+  if (!pricing) {
+    return null;
+  }
+
+  const inputTokenUpperBound = getRequestTextLengthUpperBound(input);
+  const maxOutputTokens = typeof input.params.max_tokens === "number" ? input.params.max_tokens : 0;
+  const costUsd = (
+    (inputTokenUpperBound * pricing.inputUsdPerMillionTokens) +
+    (maxOutputTokens * pricing.outputUsdPerMillionTokens)
+  ) / 1_000_000;
+
+  return Number(costUsd.toFixed(8));
+}
+
+function enforceSpendCap(input: AnthropicModelCallInput, config: ModelProviderConfig): void {
+  if (typeof config.maxUsdPerCall !== "number") {
+    return;
+  }
+
+  const estimatedMaxUsd = estimateMaxRequestCostUsd(input, config.provider, config.model);
+  if (estimatedMaxUsd === null || estimatedMaxUsd > config.maxUsdPerCall) {
+    throw new ModelProviderSpendCapError({
+      provider: config.provider,
+      operation: input.operation,
+      model: config.model,
+      maxUsdPerCall: config.maxUsdPerCall,
+      estimatedMaxUsd
+    });
+  }
+}
+
+async function createGlmMessageAttempt(
+  input: AnthropicModelCallInput,
+  config: Extract<ModelProviderConfig, { provider: "glm" }>
+): Promise<{ message: ModelMessage; usage: UsageTelemetry }> {
+  const request = buildGlmRequest(input, config.model);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, ANTHROPIC_MODEL_REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${config.endpoint.replace(/\/+$/, "")}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "authorization": `Bearer ${config.apiKey}`,
+        "content-type": "application/json",
+        "accept-language": "en-US,en"
+      },
+      body: JSON.stringify(request),
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      throw Object.assign(new Error("GLM provider request failed."), {
+        status: response.status,
+        headers: response.headers
+      });
+    }
+
+    const parsed = glmChatCompletionSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      throw new AppError("Model provider returned an invalid response.", "PROCESSING_FAILED", 502);
+    }
+
+    const text = parsed.data.choices.map((choice) => choice.message.content ?? "").filter((content) => content.length > 0).join("\n");
+    const model = parsed.data.model ?? config.model;
+    return {
+      message: {
+        type: "message",
+        model,
+        content: [
+          {
+            type: "text",
+            text
+          }
+        ],
+        usage: {
+          input_tokens: parsed.data.usage?.prompt_tokens ?? null,
+          output_tokens: parsed.data.usage?.completion_tokens ?? null,
+          cache_creation_input_tokens: null,
+          cache_read_input_tokens: parsed.data.usage?.prompt_tokens_details?.cached_tokens ?? null
+        }
+      },
+      usage: getGlmUsageTelemetry(parsed.data.usage, model)
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function emitModelCallTelemetry(
   input: AnthropicModelCallInput,
   telemetry: AnthropicModelCallTelemetry
 ): Promise<void> {
@@ -438,7 +808,7 @@ async function emitAnthropicModelCallTelemetry(
   try {
     await input.onTelemetry(telemetry);
   } catch (error) {
-    logServerError("Anthropic model provider telemetry callback failed.", error, {
+    logServerError("Model provider telemetry callback failed.", error, {
       provider: telemetry.provider,
       operation: telemetry.operation,
       model: telemetry.model,
@@ -448,15 +818,37 @@ async function emitAnthropicModelCallTelemetry(
   }
 }
 
-export function getAnthropicMessageText(response: Message): string {
+export function getAnthropicMessageText(response: Pick<ModelMessage, "content">): string {
   return response.content
-    .filter((block): block is Extract<(typeof response.content)[number], { type: "text" }> => block.type === "text")
+    .filter((block): block is ModelMessageContentBlock & { text: string } => block.type === "text" && typeof block.text === "string")
     .map((block) => block.text)
     .join("\n");
 }
 
-export async function createAnthropicMessage(input: AnthropicModelCallInput): Promise<Message> {
-  const provider: ModelProviderId = "anthropic";
+async function createProviderMessageAttempt(
+  input: AnthropicModelCallInput,
+  config: ModelProviderConfig
+): Promise<{ message: ModelMessage; usage: UsageTelemetry }> {
+  if (config.provider === "glm") {
+    return createGlmMessageAttempt(input, config);
+  }
+
+  const message = await createAnthropicMessageAttempt(input, config);
+  const responseModel = typeof message.model === "string" && message.model.trim().length > 0 ? message.model : config.model;
+  return {
+    message: {
+      ...message,
+      model: responseModel
+    },
+    usage: getAnthropicUsageTelemetry(message, responseModel)
+  };
+}
+
+export async function createAnthropicMessage(input: AnthropicModelCallInput): Promise<ModelMessage> {
+  const provider = getModelProviderIdForOperation(input.operation);
+  const config = requireModelProviderConfig(provider);
+  enforceSpendCap(input, config);
+
   const state = getModelProviderRequestState(provider);
   const slotWaitStartedAt = Date.now();
   const slot = await acquireProviderRequestSlot(state);
@@ -470,10 +862,10 @@ export async function createAnthropicMessage(input: AnthropicModelCallInput): Pr
       const currentCooldownWaitMs = await waitForProviderCooldown(state);
       if (currentCooldownWaitMs > 0) {
         cooldownWaitMs += currentCooldownWaitMs;
-        logServerInfo("Anthropic model provider cooldown wait completed.", {
+        logServerInfo("Model provider cooldown wait completed.", {
           provider,
           operation: input.operation,
-          model: input.params.model,
+          model: config.model,
           cooldownWaitMs: currentCooldownWaitMs,
           attempt,
           maxAttempts: ANTHROPIC_MODEL_RATE_LIMIT_RETRY_ATTEMPTS
@@ -482,45 +874,45 @@ export async function createAnthropicMessage(input: AnthropicModelCallInput): Pr
 
       const providerAttemptStartedAt = Date.now();
       try {
-        const message = await createAnthropicMessageAttempt(input);
-        const responseModel = typeof message.model === "string" ? message.model : input.params.model;
+        const result = await createProviderMessageAttempt(input, config);
+        const responseModel = typeof result.message.model === "string" && result.message.model.trim().length > 0 ? result.message.model : config.model;
         providerLatencyMs += Math.max(Date.now() - providerAttemptStartedAt, 0);
-        await emitAnthropicModelCallTelemetry(input, {
+        await emitModelCallTelemetry(input, {
           provider,
           operation: input.operation,
           model: responseModel,
           slotWaitMs,
           cooldownWaitMs,
           providerLatencyMs,
-          ...getAnthropicUsageTelemetry(message, responseModel),
+          ...result.usage,
           retryCount,
           status: "completed",
           providerStatus: null
         });
-        return message;
+        return result.message;
       } catch (error) {
         providerLatencyMs += Math.max(Date.now() - providerAttemptStartedAt, 0);
 
         if (error instanceof AppError) {
           const safeError = safeAppModelProviderError(error);
-          await emitAnthropicModelCallTelemetry(input, {
+          await emitModelCallTelemetry(input, {
             provider,
             operation: input.operation,
-            model: error instanceof ModelProviderBackpressureError ? error.model : input.params.model,
+            model: error instanceof ModelProviderBackpressureError || error instanceof ModelProviderSpendCapError ? error.model : config.model,
             slotWaitMs,
             cooldownWaitMs,
             providerLatencyMs,
-            ...emptyAnthropicUsageTelemetry(),
+            ...emptyModelUsageTelemetry(),
             retryCount: error instanceof ModelProviderBackpressureError ? error.retryCount : retryCount,
             status: "failed",
             providerStatus: error instanceof ModelProviderBackpressureError ? error.providerStatus : error.status
           });
-          logAnthropicModelProviderFailure(input, safeError, error.status);
+          logModelProviderFailure(input, provider, config.model, safeError, error.status);
           throw safeError;
         }
 
         const status = getErrorStatus(error);
-        const retryAfterMs = isAnthropicRateLimitError(error)
+        const retryAfterMs = isRateLimitError(error)
           ? getRateLimitRetryDelayMs(getRetryAfterHeader(error), attempt)
           : null;
 
@@ -531,16 +923,16 @@ export async function createAnthropicMessage(input: AnthropicModelCallInput): Pr
         }
 
         if (
-          !isAnthropicTimeoutError(error) &&
-          isRetryableAnthropicError(error) &&
+          !isTimeoutError(error) &&
+          isRetryableProviderError(error) &&
           attempt < ANTHROPIC_MODEL_RATE_LIMIT_RETRY_ATTEMPTS
         ) {
           retryCount += 1;
           const retryDelayMs = retryAfterMs ?? 1_000 * (2 ** attempt);
-          logServerInfo("Anthropic model provider returned a retryable failure; retrying after delay.", {
+          logServerInfo("Model provider returned a retryable failure; retrying after delay.", {
             provider,
             operation: input.operation,
-            model: input.params.model,
+            model: config.model,
             status,
             retryAfterMs: retryDelayMs,
             attempt: attempt + 1,
@@ -550,29 +942,29 @@ export async function createAnthropicMessage(input: AnthropicModelCallInput): Pr
           continue;
         }
 
-        const safeError = isAnthropicRateLimitError(error)
+        const safeError = isRateLimitError(error)
           ? new ModelProviderBackpressureError({
               provider,
               operation: input.operation,
-              model: input.params.model,
+              model: config.model,
               providerStatus: status,
               retryAfterMs,
               retryCount: attempt
           })
-          : safeProviderError(error);
-        await emitAnthropicModelCallTelemetry(input, {
+          : safeProviderError(error, provider, input.operation, config.model);
+        await emitModelCallTelemetry(input, {
           provider,
           operation: input.operation,
-          model: input.params.model,
+          model: config.model,
           slotWaitMs,
           cooldownWaitMs,
           providerLatencyMs,
-          ...emptyAnthropicUsageTelemetry(),
+          ...emptyModelUsageTelemetry(),
           retryCount,
           status: "failed",
           providerStatus: status
         });
-        logAnthropicModelProviderFailure(input, safeError, status);
+        logModelProviderFailure(input, provider, config.model, safeError, status);
         throw safeError;
       }
     }
@@ -585,4 +977,8 @@ export async function createAnthropicMessage(input: AnthropicModelCallInput): Pr
 
 export function resetAnthropicModelCallStateForTests(): void {
   providerRequestStates.clear();
+}
+
+export function getDefaultAnthropicModelNameForTests(): string {
+  return requireAnthropicModelConfig().model;
 }

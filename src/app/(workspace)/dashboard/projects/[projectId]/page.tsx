@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { AppError } from "@/lib/api-error";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
+import { isAppAdmin } from "@/lib/auth/user-role";
 import type { TrustedAuthUser } from "@/lib/auth/trusted-auth-headers";
 import { Suspense } from "react";
 import {
@@ -15,13 +16,15 @@ import {
   type ProjectDocumentListItem,
   type ProjectDocumentSummaryList
 } from "@/lib/services/document-service";
-import { getProjectMatrixData, listProjectChecklistRunsForProject } from "@/lib/services/checklist-service";
+import { getProjectMatrixData, listProjectChecklistRunsForOwnedProject } from "@/lib/services/checklist-service";
 import { getOwnedProject, listProjectOptionsForUser } from "@/lib/services/project-service";
 import { UploadDocumentsDialog } from "@/components/upload-documents-dialog";
 import { DocumentIntentLink } from "@/components/document-intent-link";
+import { DocumentRoutePrefetcher } from "@/components/document-route-prefetcher";
 import { ProjectChecklistRunPanel } from "@/components/project-checklist-run-panel";
 import { ProjectCardActions } from "@/components/project-card-actions";
 import { ProjectDocumentMembershipActions } from "@/components/project-document-membership-actions";
+import { RouteIntentLink } from "@/components/route-intent-link";
 import {
   ProjectHeaderNavigation,
   ProjectViewLayout,
@@ -32,6 +35,7 @@ import { ProjectMatrixDeferredView, ProjectMatrixView } from "@/components/proje
 import type { ProjectChecklistRunDetails, ProjectMatrixData, ProjectOption } from "@/types/api";
 
 export const dynamic = "force-dynamic";
+export const unstable_dynamicStaleTime = 300;
 
 const PROJECT_DOCUMENT_TAKE = 100;
 const DEFAULT_PROJECT_DESCRIPTION =
@@ -300,7 +304,7 @@ function CollaboratorGroup({ user }: { user: TrustedAuthUser }): JSX.Element {
   );
 }
 
-function SourcesPanel({
+export function SourcesPanel({
   defaultProjectId,
   documents,
   projectName,
@@ -324,18 +328,20 @@ function SourcesPanel({
         <h2 id="project-sources-title" className="text-[15px] font-medium leading-5 text-[#20201f]">
           Sources
         </h2>
-        <UploadDocumentsDialog
-          allowMultiple
-          buttonClassName="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#2f2f2e] transition hover:bg-[#eeeeec] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8b8b88]"
-          buttonLabel="Add project sources"
-          buttonLabelClassName="sr-only"
-          dialogTitle="Upload files"
-          mode="project"
-          projectId={defaultProjectId}
-          projectName={projectName}
-          projectOptions={projectOptions}
-          showButtonIcon
-        />
+        {sources.length === 0 ? (
+          <UploadDocumentsDialog
+            allowMultiple
+            buttonClassName="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#2f2f2e] transition hover:bg-[#eeeeec] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8b8b88]"
+            buttonLabel="Add project sources"
+            buttonLabelClassName="sr-only"
+            dialogTitle="Upload files"
+            mode="project"
+            projectId={defaultProjectId}
+            projectName={projectName}
+            projectOptions={projectOptions}
+            showButtonIcon
+          />
+        ) : null}
       </div>
 
       <div className="mx-6 mb-[21px] flex min-h-[160px] items-center justify-center rounded-[14px] bg-[#f8f7f5] px-6 py-6 text-center">
@@ -393,6 +399,7 @@ function ProjectRightPane({
   projectChecklistRuns,
   projectName,
   projectOptions,
+  showOperationalTelemetry,
   totalCount,
   totalCountExact
 }: {
@@ -401,6 +408,7 @@ function ProjectRightPane({
   projectChecklistRuns: ProjectChecklistRunDetails[];
   projectName: string;
   projectOptions: ProjectOption[];
+  showOperationalTelemetry: boolean;
   totalCount: number;
   totalCountExact: boolean;
 }): JSX.Element {
@@ -408,23 +416,24 @@ function ProjectRightPane({
 
   return (
     <aside className="space-y-4 lg:sticky lg:top-20 lg:mt-[41px] lg:self-start" aria-label="Project tools">
-      <div className="overflow-hidden rounded-[14px] border border-[#d8d7d4] bg-white text-[#20201f]">
-        <ProjectChecklistRunPanel
-          documentCount={totalCount}
-          initialRuns={projectChecklistRuns}
-          notReadyDocumentCount={notReadyDocumentCount}
-          projectId={defaultProjectId}
-          refreshOnMount={false}
-        />
-        <SourcesPanel
-          defaultProjectId={defaultProjectId}
-          documents={documents}
-          projectName={projectName}
-          projectOptions={projectOptions}
-          totalCount={totalCount}
-          totalCountExact={totalCountExact}
-        />
-      </div>
+      <ProjectChecklistRunPanel
+        documentCount={totalCount}
+        initialRuns={projectChecklistRuns}
+        notReadyDocumentCount={notReadyDocumentCount}
+        projectId={defaultProjectId}
+        refreshOnMount={false}
+        showOperationalTelemetry={showOperationalTelemetry}
+        sourcesPanel={(
+          <SourcesPanel
+            defaultProjectId={defaultProjectId}
+            documents={documents}
+            projectName={projectName}
+            projectOptions={projectOptions}
+            totalCount={totalCount}
+            totalCountExact={totalCountExact}
+          />
+        )}
+      />
     </aside>
   );
 }
@@ -523,9 +532,11 @@ async function ProjectDocumentsPanel({
 }): Promise<JSX.Element> {
   const [documentList, projectOptions] = await Promise.all([documentListPromise, projectOptionsPromise]);
   const documents = documentList.documents;
+  const documentDetailHrefs = documents.map((document) => `/dashboard/documents/${document.id}`);
 
   return (
     <section id="project-documents" className="mt-[30px] min-w-0" aria-labelledby="project-documents-title">
+      <DocumentRoutePrefetcher hrefs={documentDetailHrefs} />
       <h2 id="project-documents-title" className="sr-only">
         Documents
       </h2>
@@ -562,13 +573,15 @@ async function ProjectRightPaneData({
   projectChecklistRunsPromise,
   projectId,
   projectName,
-  projectOptionsPromise
+  projectOptionsPromise,
+  showOperationalTelemetry
 }: {
   documentListPromise: Promise<ProjectDocumentSummaryList>;
   projectChecklistRunsPromise: Promise<ProjectChecklistRunDetails[]>;
   projectId: string;
   projectName: string;
   projectOptionsPromise: Promise<ProjectOption[]>;
+  showOperationalTelemetry: boolean;
 }): Promise<JSX.Element> {
   const [documentList, projectOptions, projectChecklistRuns] = await Promise.all([
     documentListPromise,
@@ -583,6 +596,7 @@ async function ProjectRightPaneData({
       projectChecklistRuns={projectChecklistRuns}
       projectName={projectName}
       projectOptions={projectOptions}
+      showOperationalTelemetry={showOperationalTelemetry}
       totalCount={documentList.totalCount}
       totalCountExact={documentList.totalCountExact}
     />
@@ -615,7 +629,7 @@ export default async function ProjectDetailPage({ params, searchParams }: Projec
     includeTotalCount: false
   });
   const projectOptionsPromise = listProjectOptionsForUser(user.id);
-  const projectChecklistRunsPromise = listProjectChecklistRunsForProject({
+  const projectChecklistRunsPromise = listProjectChecklistRunsForOwnedProject({
     projectId: project.id,
     userId: user.id
   });
@@ -626,6 +640,7 @@ export default async function ProjectDetailPage({ params, searchParams }: Projec
       })
     : null;
   const description = project.description?.trim() || DEFAULT_PROJECT_DESCRIPTION;
+  const showOperationalTelemetry = isAppAdmin(user);
 
   return (
     <main className="min-h-screen bg-white text-[#171717]" aria-label={`${project.name} project`}>
@@ -634,14 +649,13 @@ export default async function ProjectDetailPage({ params, searchParams }: Projec
           initialView={activeView}
           main={(
             <div className="min-w-0">
-              <Link
+              <RouteIntentLink
                 href="/dashboard/projects"
-                prefetch={false}
                 className="inline-flex items-center gap-1.5 text-[14px] leading-5 text-[#4c4c49] transition hover:text-[#171717] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#777]"
               >
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                 All projects
-              </Link>
+              </RouteIntentLink>
 
               <header className="mt-[27px]">
                 <ProjectHeaderNavigation activeView={activeView} projectId={project.id} />
@@ -706,6 +720,7 @@ export default async function ProjectDetailPage({ params, searchParams }: Projec
                 projectId={project.id}
                 projectName={project.name}
                 projectOptionsPromise={projectOptionsPromise}
+                showOperationalTelemetry={showOperationalTelemetry}
               />
             </Suspense>
           )}

@@ -61,11 +61,11 @@ test("renders the left navigation in the workspace order", () => {
   expect(screen.queryByRole("link", { name: /Settings/ })).not.toBeInTheDocument();
 });
 
-test("does not prefetch dynamic workspace routes from the side navigation", () => {
+test("allows the framework to viewport-prefetch primary workspace routes", () => {
   renderNavigation();
 
   for (const label of ["Projects", "Documents"]) {
-    expect(getLink(label)).toHaveAttribute("data-prefetch", "false");
+    expect(getLink(label)).toHaveAttribute("data-prefetch", "undefined");
   }
 });
 

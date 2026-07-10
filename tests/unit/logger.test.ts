@@ -47,6 +47,28 @@ describe("server logger", () => {
     });
   });
 
+  it("keeps safe nested network diagnostics without logging raw error messages", () => {
+    const dnsError = Object.assign(new Error("getaddrinfo ENOTFOUND example.supabase.co"), {
+      code: "ENOTFOUND",
+      hostname: "example.supabase.co"
+    });
+    const providerError = Object.assign(new TypeError("fetch failed"), {
+      cause: dnsError
+    });
+
+    logServerError("Provider request failed.", providerError);
+
+    expect(consoleErrorSpy).toHaveBeenCalledWith("Provider request failed.", {
+      error: "Unexpected error",
+      context: {},
+      diagnostics: {
+        name: "TypeError",
+        causeCode: "ENOTFOUND",
+        causeHostname: "example.supabase.co"
+      }
+    });
+  });
+
   it("redacts sensitive info context keys", () => {
     logServerInfo("Document processing stage completed.", {
       documentId: "doc_123",

@@ -37,6 +37,7 @@ import {
 } from "@/lib/services/chunking-service";
 import { getDocumentEmbeddingIndexingProgress, indexDocumentChunks } from "@/lib/services/rag-service";
 import { logServerError, logServerInfo } from "@/lib/server/logger";
+import { completeWorkflowPhaseTiming, failWorkflowPhaseTiming, startWorkflowPhaseTiming } from "@/lib/timing";
 
 jest.mock("@/lib/services/audit-service", () => ({
   recordAuditEvent: jest.fn()
@@ -99,6 +100,12 @@ jest.mock("@/lib/server/logger", () => ({
   logServerInfo: jest.fn()
 }));
 
+jest.mock("@/lib/timing", () => ({
+  completeWorkflowPhaseTiming: jest.fn(),
+  failWorkflowPhaseTiming: jest.fn(),
+  startWorkflowPhaseTiming: jest.fn()
+}));
+
 const recordAuditEventMock = recordAuditEvent as jest.MockedFunction<typeof recordAuditEvent>;
 const claimDocumentForProcessingMock = claimDocumentForProcessing as jest.MockedFunction<typeof claimDocumentForProcessing>;
 const completeDocumentProcessingStageMock = completeDocumentProcessingStage as jest.MockedFunction<typeof completeDocumentProcessingStage>;
@@ -126,6 +133,9 @@ const enqueueDocumentEmbeddingIndexingMock = enqueueDocumentEmbeddingIndexing as
 const enqueueDocumentMetadataExtractionMock = enqueueDocumentMetadataExtraction as jest.MockedFunction<typeof enqueueDocumentMetadataExtraction>;
 const logServerErrorMock = logServerError as jest.MockedFunction<typeof logServerError>;
 const logServerInfoMock = logServerInfo as jest.MockedFunction<typeof logServerInfo>;
+const completeWorkflowPhaseTimingMock = completeWorkflowPhaseTiming as jest.MockedFunction<typeof completeWorkflowPhaseTiming>;
+const failWorkflowPhaseTimingMock = failWorkflowPhaseTiming as jest.MockedFunction<typeof failWorkflowPhaseTiming>;
+const startWorkflowPhaseTimingMock = startWorkflowPhaseTiming as jest.MockedFunction<typeof startWorkflowPhaseTiming>;
 
 function buildDocument(overrides: Partial<Document> = {}): Document {
   return {
@@ -258,6 +268,12 @@ beforeEach(() => {
   });
   logServerErrorMock.mockReset();
   logServerInfoMock.mockReset();
+  startWorkflowPhaseTimingMock.mockReset();
+  startWorkflowPhaseTimingMock.mockResolvedValue({ id: "timing_123" } as Awaited<ReturnType<typeof startWorkflowPhaseTiming>>);
+  completeWorkflowPhaseTimingMock.mockReset();
+  completeWorkflowPhaseTimingMock.mockResolvedValue({} as Awaited<ReturnType<typeof completeWorkflowPhaseTiming>>);
+  failWorkflowPhaseTimingMock.mockReset();
+  failWorkflowPhaseTimingMock.mockResolvedValue({} as Awaited<ReturnType<typeof failWorkflowPhaseTiming>>);
 });
 
 describe("processDocument", () => {
@@ -970,7 +986,8 @@ describe("processDocument", () => {
 
     expect(detectDocumentTypeFromTextMock).toHaveBeenCalledWith({
       rawText: "signed contract text",
-      documentTypeHint: "UNKNOWN"
+      documentTypeHint: "UNKNOWN",
+      onTelemetry: expect.any(Function)
     });
     expect(saveDocumentMetadataExtractionDocumentTypeMock).toHaveBeenCalledWith({
       documentId: "doc_123",
@@ -981,7 +998,8 @@ describe("processDocument", () => {
     expect(extractStructuredFieldsForDocumentTypeMock).toHaveBeenCalledWith({
       rawText: "signed contract text",
       documentType: "CONTRACT",
-      documentTypeHint: "UNKNOWN"
+      documentTypeHint: "UNKNOWN",
+      onTelemetry: expect.any(Function)
     });
     expect(saveDocumentMetadataExtractionMock).toHaveBeenCalledWith({
       documentId: "doc_123",
@@ -999,6 +1017,65 @@ describe("processDocument", () => {
       ) ?? 0
     );
     expect(markProcessingRunFailedMock).not.toHaveBeenCalled();
+
+    const classifierTelemetry = detectDocumentTypeFromTextMock.mock.calls[0]?.[0].onTelemetry;
+    expect(classifierTelemetry).toEqual(expect.any(Function));
+
+    completeWorkflowPhaseTimingMock.mockClear();
+    await classifierTelemetry?.({
+      provider: "glm",
+      operation: "document_type_detection",
+      model: "glm-4.7-flash",
+      slotWaitMs: 5,
+      cooldownWaitMs: 7,
+      providerLatencyMs: 40,
+      inputTokens: 120,
+      outputTokens: 12,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 6,
+      estimatedCostUsd: 0.00001,
+      retryCount: 1,
+      status: "completed",
+      providerStatus: null
+    });
+
+    expect(completeWorkflowPhaseTimingMock).toHaveBeenCalledWith(expect.objectContaining({
+      userId: "user_123",
+      documentId: "doc_123",
+      processingRunId: "run_123",
+      phaseType: "DOCUMENT_PROCESSING",
+      phaseName: "document_type_detection:provider_slot_wait",
+      durationMs: 12,
+      provider: "glm",
+      model: "glm-4.7-flash",
+      dedupeKey: "document:doc_123:run:run_123:metadata:document_type_detection:1:provider_slot_wait"
+    }));
+    expect(completeWorkflowPhaseTimingMock).toHaveBeenCalledWith(expect.objectContaining({
+      userId: "user_123",
+      documentId: "doc_123",
+      processingRunId: "run_123",
+      phaseType: "DOCUMENT_PROCESSING",
+      phaseName: "document_type_detection:provider_latency",
+      durationMs: 40,
+      inputCount: 120,
+      outputCount: 12,
+      cacheReadInputTokens: 6,
+      estimatedCostUsd: 0.00001,
+      provider: "glm",
+      model: "glm-4.7-flash",
+      dedupeKey: "document:doc_123:run:run_123:metadata:document_type_detection:1:provider_latency"
+    }));
+    expect(completeWorkflowPhaseTimingMock).toHaveBeenCalledWith(expect.objectContaining({
+      userId: "user_123",
+      documentId: "doc_123",
+      processingRunId: "run_123",
+      phaseType: "DOCUMENT_PROCESSING",
+      phaseName: "document_type_detection:provider_retry_count",
+      inputCount: 1,
+      provider: "glm",
+      model: "glm-4.7-flash",
+      dedupeKey: "document:doc_123:run:run_123:metadata:document_type_detection:1:provider_retry_count"
+    }));
   });
 
   it("records optional metadata operational failure without failing checklist-ready documents", async () => {

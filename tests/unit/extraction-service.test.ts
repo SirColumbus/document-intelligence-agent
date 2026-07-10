@@ -14,7 +14,14 @@ jest.mock("@anthropic-ai/sdk", () => ({
 }));
 
 jest.mock("@/lib/env", () => ({
-  getEnv: jest.fn()
+  getEnv: jest.fn(),
+  getModelProviderIdForOperation: jest.fn(() => "anthropic"),
+  requireModelProviderConfig: jest.fn(() => ({
+    provider: "anthropic",
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: undefined
+  }))
 }));
 
 const getEnvMock = getEnv as jest.MockedFunction<typeof getEnv>;

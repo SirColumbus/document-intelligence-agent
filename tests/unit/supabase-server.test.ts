@@ -7,6 +7,7 @@ import { signAppAuthSession } from "@/lib/auth/app-session";
 import { APP_AUTH_SESSION_COOKIE, SUPABASE_ACCESS_TOKEN_COOKIE } from "@/lib/auth/session-cookies";
 import { logServerError } from "@/lib/server/logger";
 import {
+  TRUSTED_AUTH_USER_APP_METADATA_HEADER,
   TRUSTED_AUTH_USER_ID_HEADER,
   TRUSTED_AUTH_USER_SIGNED_AT_HEADER,
   TRUSTED_AUTH_USER_SIGNATURE_HEADER,
@@ -109,6 +110,19 @@ describe("server auth trusted headers", () => {
     await expect(getCurrentUser()).resolves.toMatchObject({
       id: "user_123"
     });
+  });
+
+  it("rejects forwarded app metadata when it is not covered by the proxy signature", async () => {
+    const signedAt = Date.now();
+    const signature = await signTrustedAuthUser({ id: "user_123" }, "service-role-key", signedAt);
+    mockHeaders.mockResolvedValue(new Headers({
+      [TRUSTED_AUTH_USER_ID_HEADER]: "user_123",
+      [TRUSTED_AUTH_USER_APP_METADATA_HEADER]: JSON.stringify({ role: "admin" }),
+      [TRUSTED_AUTH_USER_SIGNED_AT_HEADER]: signedAt.toString(),
+      [TRUSTED_AUTH_USER_SIGNATURE_HEADER]: signature
+    }));
+
+    await expect(getCurrentUser()).resolves.toBeNull();
   });
 
   it("accepts a signed local app session without calling Supabase Auth", async () => {

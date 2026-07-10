@@ -139,7 +139,7 @@ test("links document rows to the canonical document detail route", async () => {
   expect(screen.getAllByRole("link", { name: "Open Contract review" })[0]).toHaveAttribute("href", "/dashboard/documents/doc_123");
 });
 
-test("prefetches document detail routes only after user intent", async () => {
+test("allows visible document detail routes to prefetch and still dedupes user intent prefetch", async () => {
   listDocumentTableSummariesForUserMock.mockResolvedValue({
     documents: [
       buildDocumentSummary({ id: "doc_intent_1", displayName: "Intent one" }),
@@ -158,8 +158,8 @@ test("prefetches document detail routes only after user intent", async () => {
   const firstDocumentLinks = screen.getAllByRole("link", { name: "Open Intent one" });
   const secondDocumentLinks = screen.getAllByRole("link", { name: "Open Intent two" });
 
-  expect(firstDocumentLinks[0]).toHaveAttribute("data-prefetch", "false");
-  expect(secondDocumentLinks[0]).toHaveAttribute("data-prefetch", "false");
+  expect(firstDocumentLinks[0]).toHaveAttribute("data-prefetch", "true");
+  expect(secondDocumentLinks[0]).toHaveAttribute("data-prefetch", "true");
   expect(mockPrefetch).not.toHaveBeenCalled();
 
   fireEvent.pointerEnter(firstDocumentLinks[0]);

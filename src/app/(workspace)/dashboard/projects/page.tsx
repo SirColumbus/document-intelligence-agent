@@ -1,11 +1,13 @@
-import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Grid2X2, List } from "lucide-react";
-import type { ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import { CreateProjectDialog } from "@/components/create-project-dialog";
 import { ProjectCardActions } from "@/components/project-card-actions";
 import { ProjectFilterBar } from "@/components/project-filter-bar";
+import { RouteIntentLink } from "@/components/route-intent-link";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
+import { isTransientDatabaseError, withTransientDatabaseRetry } from "@/lib/server/database-errors";
+import { logServerError } from "@/lib/server/logger";
 import { listProjectSummariesForUser, type ProjectSortFilter } from "@/lib/services/project-service";
 import type { ProjectSummary } from "@/types/api";
 
@@ -103,9 +105,8 @@ function ProjectCard({ project }: { project: ProjectSummary }): JSX.Element {
       className="group relative flex h-[160px] min-w-0 flex-col rounded-[10px] border border-[#e4e4e4] bg-[#FCFCFB] px-4 py-[15px] text-left shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:bg-white"
     >
       <ProjectCardActions project={{ id: project.id, name: project.name, description: project.description }} />
-      <Link
+      <RouteIntentLink
         href={`/dashboard/projects/${project.id}`}
-        prefetch={false}
         aria-label={`Open ${project.name}`}
         className="flex min-h-0 flex-1 flex-col rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-[#777]"
       >
@@ -114,7 +115,7 @@ function ProjectCard({ project }: { project: ProjectSummary }): JSX.Element {
         </h3>
         <p className="mt-[15px] line-clamp-3 text-sm leading-5 text-[#5f5f5f]">{description}</p>
         <p className="mt-auto pt-3 text-sm leading-5 text-[#8f8f8f]">{formatRelativeUpdatedTime(project.updatedAt)}</p>
-      </Link>
+      </RouteIntentLink>
     </article>
   );
 }
@@ -129,6 +130,20 @@ function ProjectTiles({ projects }: { projects: ProjectSummary[] }): JSX.Element
       {projects.map((project) => (
         <ProjectCard key={project.id} project={project} />
       ))}
+    </div>
+  );
+}
+
+function ProjectCardSkeleton({ id }: { id: string }): JSX.Element {
+  return (
+    <div
+      key={id}
+      className="flex h-[160px] min-w-0 flex-col rounded-[10px] border border-[#e4e4e4] bg-[#FCFCFB] px-4 py-[15px]"
+    >
+      <div className="h-5 w-40 animate-pulse rounded bg-[#eeeeee]" />
+      <div className="mt-[18px] h-4 w-full animate-pulse rounded bg-[#eeeeee]" />
+      <div className="mt-2 h-4 w-3/4 animate-pulse rounded bg-[#eeeeee]" />
+      <div className="mt-auto h-4 w-28 animate-pulse rounded bg-[#eeeeee]" />
     </div>
   );
 }
@@ -149,7 +164,36 @@ function ProjectResultsSection({ children }: { children: ReactNode }): JSX.Eleme
   );
 }
 
-async function ProjectResults({
+function ProjectResultsFallback(): JSX.Element {
+  return (
+    <ProjectResultsSection>
+      <div
+        role="status"
+        aria-label="Loading projects"
+        className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,404px),404px))] justify-start gap-3"
+      >
+        {["one", "two", "three", "four", "five", "six"].map((id) => (
+          <ProjectCardSkeleton key={id} id={id} />
+        ))}
+      </div>
+    </ProjectResultsSection>
+  );
+}
+
+function ProjectDataUnavailableState(): JSX.Element {
+  return (
+    <div className="flex min-h-[220px] items-center justify-center rounded-[10px] border border-[#eceae6] bg-[#faf9f7] px-6 py-10 text-center">
+      <div className="max-w-[360px]">
+        <h3 className="text-[15px] font-semibold leading-5 text-[#343431]">Projects are temporarily unavailable</h3>
+        <p className="mt-3 text-sm leading-5 text-[#686762]">
+          The database connection is not responding. Refresh in a moment; your projects have not been changed.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+export async function ProjectResults({
   query,
   sort,
   userId
@@ -158,12 +202,29 @@ async function ProjectResults({
   sort: ProjectSortFilter;
   userId: string;
 }): Promise<JSX.Element> {
-  const projectList = await listProjectSummariesForUser(userId, {
-    query,
-    sortBy: sort,
-    take: PROJECTS_PAGE_SIZE,
-    includeTotalCount: false
-  });
+  let projectList: Awaited<ReturnType<typeof listProjectSummariesForUser>>;
+  try {
+    projectList = await withTransientDatabaseRetry(() => listProjectSummariesForUser(userId, {
+      query,
+      sortBy: sort,
+      take: PROJECTS_PAGE_SIZE,
+      includeTotalCount: false
+    }), {
+      attempts: 3,
+      delayMs: 250
+    });
+  } catch (error) {
+    if (!isTransientDatabaseError(error)) {
+      throw error;
+    }
+
+    logServerError("Project list temporarily unavailable.", error, { route: "dashboard_projects" });
+    return (
+      <ProjectResultsSection>
+        <ProjectDataUnavailableState />
+      </ProjectResultsSection>
+    );
+  }
 
   return (
     <ProjectResultsSection>
@@ -232,7 +293,9 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps):
 
         <ProjectFilterBar query={query} sort={sort} />
 
-        {await ProjectResults({ query, sort, userId: user.id })}
+        <Suspense key={`${query}:${sort}`} fallback={<ProjectResultsFallback />}>
+          <ProjectResults query={query} sort={sort} userId={user.id} />
+        </Suspense>
       </section>
     </main>
   );

@@ -466,6 +466,8 @@ export type ProjectChecklistRunDocumentDetails = {
   projectRunId: string;
   projectId: string;
   documentId: string;
+  fileName: string;
+  displayName: string;
   projectDocumentId: string | null;
   documentRunId: string | null;
   status: ProjectChecklistRunDocumentStatus;
@@ -649,6 +651,7 @@ export type RunTimingWaterfallItem = {
   startedAt: string;
   completedAt: string | null;
   failedAt: string | null;
+  projectRunDocumentId: string | null;
   durationMs: number | null;
   inputCount: number | null;
   outputCount: number | null;

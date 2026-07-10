@@ -6,6 +6,12 @@ function transientDatabaseError(): Error {
   return error;
 }
 
+function sessionPoolExhaustedError(): Error {
+  const error = new Error("Error querying the database: FATAL: (EMAXCONNSESSION) max clients reached in session mode - max clients are limited to pool_size: 15");
+  error.name = "PrismaClientUnknownRequestError";
+  return error;
+}
+
 describe("api error mapping", () => {
   it("preserves controlled app errors", () => {
     expect(toApiError(new AppError("Project was not found.", "NOT_FOUND", 404))).toEqual({
@@ -20,6 +26,16 @@ describe("api error mapping", () => {
 
   it("maps transient database connectivity failures to a safe 503", () => {
     expect(toApiError(transientDatabaseError())).toEqual({
+      status: 503,
+      body: {
+        error: "Database is temporarily unavailable. Please try again.",
+        code: "INTERNAL_ERROR"
+      }
+    });
+  });
+
+  it("maps transient Supabase session pool exhaustion to a safe 503", () => {
+    expect(toApiError(sessionPoolExhaustedError())).toEqual({
       status: 503,
       body: {
         error: "Database is temporarily unavailable. Please try again.",

@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { listDocumentTableSummariesForUser } from "@/lib/services/document-service";
 import { UploadDocumentsDialog } from "@/components/upload-documents-dialog";
 import { DocumentIntentLink } from "@/components/document-intent-link";
+import { DocumentRoutePrefetcher } from "@/components/document-route-prefetcher";
 import { LibraryFilterBar, type LibraryCreatedFilter, type LibraryStatusFilter } from "@/components/library-filter-bar";
 import { DocumentRowActions } from "@/components/document-row-actions";
 import { StatusBadge } from "@/components/status-badge";
@@ -182,8 +183,11 @@ export async function DocumentsTable({
         value: nextCursor
       })
     : null;
+  const documentDetailHrefs = documents.map((document) => `${DOCUMENTS_PATH}/${document.id}`);
+
   return (
     <>
+      <DocumentRoutePrefetcher hrefs={documentDetailHrefs} />
       <section className="mt-[31px] overflow-x-auto">
         <table className="w-full min-w-[1054px] table-fixed border-collapse">
           <colgroup>

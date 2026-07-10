@@ -1,6 +1,7 @@
 export const TRUSTED_AUTH_USER_ID_HEADER = "x-dia-auth-user-id";
 export const TRUSTED_AUTH_USER_EMAIL_HEADER = "x-dia-auth-user-email";
 export const TRUSTED_AUTH_USER_NAME_HEADER = "x-dia-auth-user-name";
+export const TRUSTED_AUTH_USER_APP_METADATA_HEADER = "x-dia-auth-user-app-metadata";
 export const TRUSTED_AUTH_USER_SIGNATURE_HEADER = "x-dia-auth-user-signature";
 export const TRUSTED_AUTH_USER_SIGNED_AT_HEADER = "x-dia-auth-user-signed-at";
 
@@ -10,11 +11,12 @@ export type TrustedAuthUser = {
   id: string;
   email?: string;
   name?: string;
+  app_metadata?: Record<string, unknown>;
   user_metadata?: Record<string, unknown>;
 };
 
-function getTrustedAuthPayload(user: Pick<TrustedAuthUser, "id" | "email" | "name">, signedAt: number): string {
-  return JSON.stringify([user.id, user.email ?? "", user.name ?? "", signedAt]);
+function getTrustedAuthPayload(user: Pick<TrustedAuthUser, "id" | "email" | "name" | "app_metadata">, signedAt: number): string {
+  return JSON.stringify([user.id, user.email ?? "", user.name ?? "", user.app_metadata ?? null, signedAt]);
 }
 
 function toHex(buffer: ArrayBuffer): string {
@@ -61,14 +63,14 @@ async function importTrustedAuthKey(secret: string): Promise<CryptoKey> {
   );
 }
 
-export async function signTrustedAuthUser(user: Pick<TrustedAuthUser, "id" | "email" | "name">, secret: string, signedAt = Date.now()): Promise<string> {
+export async function signTrustedAuthUser(user: Pick<TrustedAuthUser, "id" | "email" | "name" | "app_metadata">, secret: string, signedAt = Date.now()): Promise<string> {
   const key = await importTrustedAuthKey(secret);
   const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(getTrustedAuthPayload(user, signedAt)));
   return toHex(signature);
 }
 
 export async function verifyTrustedAuthUser(
-  user: Pick<TrustedAuthUser, "id" | "email" | "name">,
+  user: Pick<TrustedAuthUser, "id" | "email" | "name" | "app_metadata">,
   signature: string,
   signedAt: string,
   secret: string

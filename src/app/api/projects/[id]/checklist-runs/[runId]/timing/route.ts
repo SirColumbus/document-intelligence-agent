@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { toApiError } from "@/lib/api-error";
 import { requireCurrentUser } from "@/lib/auth/supabase-server";
+import { requireAppAdmin } from "@/lib/auth/user-role";
 import { requireDatabaseUrl } from "@/lib/env";
 import { withTransientDatabaseRetry } from "@/lib/server/database-errors";
 import { logServerError } from "@/lib/server/logger";
@@ -25,6 +26,7 @@ export async function GET(
   try {
     requireDatabaseUrl();
     const user = await requireCurrentUser();
+    requireAppAdmin(user);
     const timing = await withTransientDatabaseRetry(() => getProjectChecklistRunTimingSummary({
       userId: user.id,
       projectId: id,
