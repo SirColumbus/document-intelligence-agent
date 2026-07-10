@@ -6,7 +6,7 @@ const globalForPrisma = globalThis as unknown as {
   prismaDatabaseUrl?: string;
 };
 
-export const DEFAULT_PRISMA_CONNECTION_LIMIT = 5;
+export const DEFAULT_PRISMA_CONNECTION_LIMIT = 1;
 const REQUIRED_PRISMA_DELEGATE_KEYS = [
   "projectDocument",
   "projectMatrixCell",

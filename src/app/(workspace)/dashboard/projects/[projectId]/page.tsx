@@ -10,6 +10,8 @@ import { AppError } from "@/lib/api-error";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
 import { isAppAdmin } from "@/lib/auth/user-role";
 import type { TrustedAuthUser } from "@/lib/auth/trusted-auth-headers";
+import { isTransientDatabaseError, withTransientDatabaseRetry } from "@/lib/server/database-errors";
+import { logServerError } from "@/lib/server/logger";
 import { Suspense } from "react";
 import {
   listProjectDocumentSummariesForUser,
@@ -40,6 +42,10 @@ export const unstable_dynamicStaleTime = 300;
 const PROJECT_DOCUMENT_TAKE = 100;
 const DEFAULT_PROJECT_DESCRIPTION =
   "Use this project to keep related source documents and matrix work organized for review.";
+const PROJECT_DETAIL_DATABASE_RETRY_OPTIONS = {
+  attempts: 3,
+  delayMs: 250
+} as const;
 
 type ProjectDetailPageProps = {
   params: Promise<{
@@ -470,6 +476,45 @@ function ProjectDocumentsFallback(): JSX.Element {
   );
 }
 
+function ProjectDataUnavailableState(): JSX.Element {
+  return (
+    <section className="mt-[30px] flex min-h-[260px] items-center justify-center rounded-[10px] border border-[#eceae6] bg-[#faf9f7] px-6 py-10 text-center">
+      <div className="max-w-[360px]">
+        <h2 className="text-[15px] font-semibold leading-5 text-[#343431]">Project data is temporarily unavailable</h2>
+        <p className="mt-3 text-sm leading-5 text-[#686762]">
+          The database connection is not responding. Refresh in a moment; your project has not been changed.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function ProjectToolsUnavailableState(): JSX.Element {
+  return (
+    <aside className="space-y-4 lg:sticky lg:top-20 lg:mt-[41px] lg:self-start" aria-label="Project tools temporarily unavailable">
+      <div className="rounded-[14px] border border-[#d8d7d4] bg-white px-6 py-6 text-[#20201f]">
+        <h2 className="text-[15px] font-semibold leading-5 text-[#343431]">Project tools are temporarily unavailable</h2>
+        <p className="mt-3 text-sm leading-5 text-[#686762]">
+          The database connection is not responding. Refresh in a moment; no project data has been changed.
+        </p>
+      </div>
+    </aside>
+  );
+}
+
+function ProjectMatrixUnavailableState({ projectName }: { projectName: string }): JSX.Element {
+  return (
+    <section className="mt-8 min-w-0 text-[#171717]" aria-label={`${projectName} matrix temporarily unavailable`}>
+      <div className="rounded-[10px] border border-[#eceae6] bg-[#faf9f7] px-6 py-10 text-center">
+        <h2 className="text-[15px] font-semibold leading-5 text-[#343431]">Matrix is temporarily unavailable</h2>
+        <p className="mt-3 text-sm leading-5 text-[#686762]">
+          The database connection is not responding. Refresh in a moment; your matrix has not been changed.
+        </p>
+      </div>
+    </section>
+  );
+}
+
 function ProjectRightPaneFallback(): JSX.Element {
   return (
     <aside className="space-y-4 lg:sticky lg:top-20 lg:mt-[41px] lg:self-start" aria-label="Loading project tools">
@@ -530,7 +575,19 @@ async function ProjectDocumentsPanel({
   projectName: string;
   projectOptionsPromise: Promise<ProjectOption[]>;
 }): Promise<JSX.Element> {
-  const [documentList, projectOptions] = await Promise.all([documentListPromise, projectOptionsPromise]);
+  let documentList: ProjectDocumentSummaryList;
+  let projectOptions: ProjectOption[];
+  try {
+    [documentList, projectOptions] = await Promise.all([documentListPromise, projectOptionsPromise]);
+  } catch (error) {
+    if (!isTransientDatabaseError(error)) {
+      throw error;
+    }
+
+    logServerError("Project document panel temporarily unavailable.", error, { route: "project_detail", projectId });
+    return <ProjectDataUnavailableState />;
+  }
+
   const documents = documentList.documents;
   const documentDetailHrefs = documents.map((document) => `/dashboard/documents/${document.id}`);
 
@@ -563,7 +620,17 @@ async function ProjectMatrixPanel({
   projectId: string;
   projectName: string;
 }): Promise<JSX.Element> {
-  const matrix = await matrixPromise;
+  let matrix: ProjectMatrixData;
+  try {
+    matrix = await matrixPromise;
+  } catch (error) {
+    if (!isTransientDatabaseError(error)) {
+      throw error;
+    }
+
+    logServerError("Project matrix temporarily unavailable.", error, { route: "project_detail", projectId });
+    return <ProjectMatrixUnavailableState projectName={projectName} />;
+  }
 
   return <ProjectMatrixView projectId={projectId} projectName={projectName} initialMatrixData={matrix} refreshOnMount={false} />;
 }
@@ -583,11 +650,23 @@ async function ProjectRightPaneData({
   projectOptionsPromise: Promise<ProjectOption[]>;
   showOperationalTelemetry: boolean;
 }): Promise<JSX.Element> {
-  const [documentList, projectOptions, projectChecklistRuns] = await Promise.all([
-    documentListPromise,
-    projectOptionsPromise,
-    projectChecklistRunsPromise
-  ]);
+  let documentList: ProjectDocumentSummaryList;
+  let projectOptions: ProjectOption[];
+  let projectChecklistRuns: ProjectChecklistRunDetails[];
+  try {
+    [documentList, projectOptions, projectChecklistRuns] = await Promise.all([
+      documentListPromise,
+      projectOptionsPromise,
+      projectChecklistRunsPromise
+    ]);
+  } catch (error) {
+    if (!isTransientDatabaseError(error)) {
+      throw error;
+    }
+
+    logServerError("Project right pane temporarily unavailable.", error, { route: "project_detail", projectId });
+    return <ProjectToolsUnavailableState />;
+  }
 
   return (
     <ProjectRightPane
@@ -614,30 +693,45 @@ export default async function ProjectDetailPage({ params, searchParams }: Projec
 
   const project = await (async () => {
     try {
-      return await getOwnedProject(projectId, user.id);
+      return await withTransientDatabaseRetry(() => getOwnedProject(projectId, user.id), PROJECT_DETAIL_DATABASE_RETRY_OPTIONS);
     } catch (error) {
       if (error instanceof AppError && error.code === "NOT_FOUND") {
         notFound();
+      }
+
+      if (isTransientDatabaseError(error)) {
+        logServerError("Project detail temporarily unavailable.", error, { route: "project_detail", projectId });
+        return null;
       }
 
       throw error;
     }
   })();
 
-  const documentListPromise = listProjectDocumentSummariesForUser(user.id, project.id, {
+  if (!project) {
+    return (
+      <main className="min-h-screen bg-white text-[#171717]" aria-label="Project temporarily unavailable">
+        <div className="mx-auto flex min-h-screen w-full max-w-[1280px] flex-col px-[55px] pb-10 pt-20 max-md:px-5">
+          <ProjectDataUnavailableState />
+        </div>
+      </main>
+    );
+  }
+
+  const documentListPromise = withTransientDatabaseRetry(() => listProjectDocumentSummariesForUser(user.id, project.id, {
     take: PROJECT_DOCUMENT_TAKE,
     includeTotalCount: false
-  });
-  const projectOptionsPromise = listProjectOptionsForUser(user.id);
-  const projectChecklistRunsPromise = listProjectChecklistRunsForOwnedProject({
+  }), PROJECT_DETAIL_DATABASE_RETRY_OPTIONS);
+  const projectOptionsPromise = withTransientDatabaseRetry(() => listProjectOptionsForUser(user.id), PROJECT_DETAIL_DATABASE_RETRY_OPTIONS);
+  const projectChecklistRunsPromise = withTransientDatabaseRetry(() => listProjectChecklistRunsForOwnedProject({
     projectId: project.id,
     userId: user.id
-  });
+  }), PROJECT_DETAIL_DATABASE_RETRY_OPTIONS);
   const matrixPromise = activeView === "matrix"
-    ? getProjectMatrixData({
+    ? withTransientDatabaseRetry(() => getProjectMatrixData({
         projectId: project.id,
         userId: user.id
-      })
+      }), PROJECT_DETAIL_DATABASE_RETRY_OPTIONS)
     : null;
   const description = project.description?.trim() || DEFAULT_PROJECT_DESCRIPTION;
   const showOperationalTelemetry = isAppAdmin(user);
