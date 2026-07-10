@@ -3,6 +3,8 @@ import { databaseNotConfigured, storageNotConfigured } from "@/lib/api-error";
 
 // Schema contract: must match Prisma pgvector storage and vector search migrations.
 export const DATABASE_EMBEDDING_VECTOR_DIMENSIONS = 1024;
+export const MODEL_PROVIDER_IDS = ["anthropic", "glm"] as const;
+export type ModelProviderId = (typeof MODEL_PROVIDER_IDS)[number];
 export const EMBEDDING_PROVIDER_IDS = ["voyage", "jina"] as const;
 export type EmbeddingProviderId = (typeof EMBEDDING_PROVIDER_IDS)[number];
 
@@ -13,7 +15,7 @@ const envSchema = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
   SUPABASE_STORAGE_BUCKET: z.string().min(1).default("documents"),
   ANTHROPIC_API_KEY: z.string().min(1),
-  ANTHROPIC_MODEL: z.string().min(1).default("claude-sonnet-4-6"),
+  ANTHROPIC_MODEL: z.string().min(1).default("claude-haiku-4-5"),
   AWS_REGION: z.string().min(1).optional(),
   AWS_ACCESS_KEY_ID: z.string().min(1).optional(),
   AWS_SECRET_ACCESS_KEY: z.string().min(1).optional(),
@@ -38,6 +40,29 @@ const textractConfigSchema = z.object({
 });
 
 export type TextractConfig = z.infer<typeof textractConfigSchema>;
+
+const modelSpendCapSchema = z.coerce.number().positive().optional();
+
+const anthropicModelConfigSchema = z.object({
+  apiKey: z.string().min(1),
+  model: z.string().min(1).default("claude-haiku-4-5"),
+  maxUsdPerCall: modelSpendCapSchema
+});
+
+export type AnthropicModelConfig = z.infer<typeof anthropicModelConfigSchema>;
+
+const glmModelConfigSchema = z.object({
+  apiKey: z.string().min(1),
+  model: z.string().min(1).default("glm-4.5-air"),
+  endpoint: z.string().url().default("https://api.z.ai/api/paas/v4"),
+  maxUsdPerCall: modelSpendCapSchema
+});
+
+export type GlmModelConfig = z.infer<typeof glmModelConfigSchema>;
+
+export type ModelProviderConfig =
+  | ({ provider: "anthropic" } & AnthropicModelConfig)
+  | ({ provider: "glm" } & GlmModelConfig);
 
 const voyageEmbeddingConfigSchema = z.object({
   apiKey: z.string().min(1),
@@ -92,7 +117,29 @@ function getOptionalEnv(name: keyof NodeJS.ProcessEnv): string | undefined {
   return value && value.trim().length > 0 ? value : undefined;
 }
 
+const modelProviderIdSchema = z.enum(MODEL_PROVIDER_IDS);
 const embeddingProviderIdSchema = z.enum(EMBEDDING_PROVIDER_IDS);
+
+export function getModelProviderId(): ModelProviderId {
+  const value = getOptionalEnv("MODEL_PROVIDER") ?? "anthropic";
+  const parsed = modelProviderIdSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(`Invalid model provider configuration: MODEL_PROVIDER must be one of ${MODEL_PROVIDER_IDS.join(", ")}.`);
+  }
+
+  return parsed.data;
+}
+
+export function getModelProviderIdForOperation(operation: string): ModelProviderId {
+  const operationKey = `MODEL_PROVIDER_${operation.toUpperCase()}`;
+  const value = getOptionalEnv(operationKey) ?? getModelProviderId();
+  const parsed = modelProviderIdSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(`Invalid model provider configuration: ${operationKey} must be one of ${MODEL_PROVIDER_IDS.join(", ")}.`);
+  }
+
+  return parsed.data;
+}
 
 export function getEmbeddingProviderId(): EmbeddingProviderId {
   const value = getOptionalEnv("EMBEDDING_PROVIDER") ?? "jina";
@@ -204,6 +251,49 @@ export function getOptionalTextractConfig(): TextractConfig | null {
   }
 
   return parsed.data;
+}
+
+export function requireAnthropicModelConfig(): AnthropicModelConfig {
+  const apiKey = getOptionalEnv("ANTHROPIC_API_KEY");
+  const model = getOptionalEnv("ANTHROPIC_MODEL") ?? "claude-haiku-4-5";
+  const maxUsdPerCall = getOptionalEnv("MODEL_MAX_USD_PER_CALL");
+
+  const parsed = anthropicModelConfigSchema.safeParse({ apiKey, model, maxUsdPerCall });
+  if (!parsed.success) {
+    const missing = parsed.error.issues.map((issue) => issue.path.join(".")).join(", ");
+    throw new Error(`Invalid Anthropic model environment configuration: ${missing}`);
+  }
+
+  return parsed.data;
+}
+
+export function requireGlmModelConfig(): GlmModelConfig {
+  const apiKey = getOptionalEnv("GLM_API_KEY");
+  const model = getOptionalEnv("GLM_MODEL") ?? "glm-4.7-flash";
+  const endpoint = getOptionalEnv("GLM_API_BASE_URL") ?? "https://api.z.ai/api/paas/v4";
+  const maxUsdPerCall = getOptionalEnv("MODEL_MAX_USD_PER_CALL");
+
+  const parsed = glmModelConfigSchema.safeParse({ apiKey, model, endpoint, maxUsdPerCall });
+  if (!parsed.success) {
+    const missing = parsed.error.issues.map((issue) => issue.path.join(".")).join(", ");
+    throw new Error(`Invalid GLM model environment configuration: ${missing}`);
+  }
+
+  return parsed.data;
+}
+
+export function requireModelProviderConfig(providerId: ModelProviderId = getModelProviderId()): ModelProviderConfig {
+  if (providerId === "glm") {
+    return {
+      provider: "glm",
+      ...requireGlmModelConfig()
+    };
+  }
+
+  return {
+    provider: "anthropic",
+    ...requireAnthropicModelConfig()
+  };
 }
 
 export function requireVoyageEmbeddingConfig(): VoyageEmbeddingConfig {

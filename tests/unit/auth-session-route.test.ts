@@ -203,6 +203,31 @@ describe("auth session route", () => {
     }));
   });
 
+  it("does not retry non-retryable Supabase Auth DNS failures", async () => {
+    const dnsError = Object.assign(new Error("getaddrinfo ENOTFOUND lhenymeqikwwkfztqran.supabase.co"), {
+      code: "ENOTFOUND"
+    });
+    const providerError = Object.assign(new TypeError("fetch failed"), {
+      cause: dnsError
+    });
+    getUserMock.mockRejectedValue(providerError);
+
+    const response = await POST(createJsonRequest({
+      accessToken: "access-token",
+      refreshToken: "refresh-token",
+      expiresIn: 3600
+    }));
+
+    await expect(response.json()).resolves.toMatchObject({
+      code: "INTERNAL_ERROR",
+      error: "Authentication provider is temporarily unavailable. Please try again."
+    });
+    expect(response.status).toBe(503);
+    expect(getUserMock).toHaveBeenCalledTimes(1);
+    expect(logServerErrorMock).toHaveBeenCalledWith("Supabase auth provider unavailable during session sync.", providerError);
+    expect(setCookieMock).not.toHaveBeenCalled();
+  });
+
   it("returns a controlled unavailable response when Supabase Auth reports a retryable fetch failure", async () => {
     const providerError = {
       name: "AuthRetryableFetchError",

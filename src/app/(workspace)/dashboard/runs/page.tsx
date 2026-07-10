@@ -4,10 +4,11 @@ import { Suspense } from "react";
 import { DocumentIntentLink } from "@/components/document-intent-link";
 import { StatusBadge } from "@/components/status-badge";
 import { getCurrentUser } from "@/lib/auth/supabase-server";
-import { listDocumentSummariesForUser } from "@/lib/services/document-service";
+import { listDocumentTableSummariesForUser } from "@/lib/services/document-service";
 import type { DocumentSummary } from "@/types/api";
 
 export const dynamic = "force-dynamic";
+export const unstable_dynamicStaleTime = 300;
 
 function formatDateTime(value: string): string {
   return new Intl.DateTimeFormat("en", {
@@ -57,7 +58,10 @@ function RunsFallback(): JSX.Element {
 }
 
 async function RunsList({ userId }: { userId: string }): Promise<JSX.Element> {
-  const runList = await listDocumentSummariesForUser(userId, { take: 25 });
+  const runList = await listDocumentTableSummariesForUser(userId, {
+    take: 25,
+    includeTotalCount: false
+  });
 
   if (runList.documents.length === 0) {
     return (

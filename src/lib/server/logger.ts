@@ -50,6 +50,10 @@ function toSafeErrorDiagnostics(error: unknown): SafeErrorDiagnostics | undefine
   const name = getStringProperty(error, "name");
   const code = getStringProperty(error, "code");
   const errorCode = getStringProperty(error, "errorCode");
+  const cause = isRecord(error.cause) ? error.cause : null;
+  const causeName = cause ? getStringProperty(cause, "name") : null;
+  const causeCode = cause ? getStringProperty(cause, "code") : null;
+  const causeHostname = cause ? getStringProperty(cause, "hostname") : null;
 
   if (name && name !== "Error") {
     diagnostics.name = name;
@@ -61,6 +65,18 @@ function toSafeErrorDiagnostics(error: unknown): SafeErrorDiagnostics | undefine
 
   if (errorCode && errorCode !== code) {
     diagnostics.errorCode = errorCode;
+  }
+
+  if (causeName && causeName !== "Error") {
+    diagnostics.causeName = causeName;
+  }
+
+  if (causeCode) {
+    diagnostics.causeCode = causeCode;
+  }
+
+  if (causeHostname) {
+    diagnostics.causeHostname = causeHostname;
   }
 
   return Object.keys(diagnostics).length > 0 ? diagnostics : undefined;

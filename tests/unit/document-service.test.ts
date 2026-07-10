@@ -1445,42 +1445,36 @@ describe("documentService", () => {
     });
 
     it("can skip the exact membership count for project detail navigation", async () => {
-      const projectDocumentFindManyMock = jest.fn().mockReturnValue([
+      const queryRawMock = jest.fn().mockResolvedValue([
         {
-          document: {
-            id: "doc_project",
-            fileName: "project-contract.pdf",
-            displayName: "Project contract",
-            status: "PROCESSING",
-            failureReason: null,
-            pageCount: null,
-            processingRunId: null,
-            processingStages: [],
-            _count: {
-              chunks: 1
-            },
-            updatedAt: new Date("2026-06-23T18:00:00.000Z")
-          }
+          documentId: "doc_project",
+          fileName: "project-contract.pdf",
+          displayName: "Project contract",
+          status: "PROCESSING",
+          failureReason: null,
+          pageCount: null,
+          processingRunId: null,
+          processingStages: [],
+          chunkCount: 1,
+          indexedChunkCount: 0,
+          updatedAt: new Date("2026-06-23T18:00:00.000Z")
         },
         {
-          document: {
-            id: "doc_project_next",
-            fileName: "next-contract.pdf",
-            displayName: "Next contract",
-            status: "PENDING",
-            failureReason: null,
-            pageCount: null,
-            processingRunId: null,
-            processingStages: [],
-            _count: {
-              chunks: 0
-            },
-            updatedAt: new Date("2026-06-24T18:00:00.000Z")
-          }
+          documentId: "doc_project_next",
+          fileName: "next-contract.pdf",
+          displayName: "Next contract",
+          status: "PENDING",
+          failureReason: null,
+          pageCount: null,
+          processingRunId: null,
+          processingStages: [],
+          chunkCount: 0,
+          indexedChunkCount: 0,
+          updatedAt: new Date("2026-06-24T18:00:00.000Z")
         }
       ]);
+      const projectDocumentFindManyMock = jest.fn();
       const projectDocumentCountMock = jest.fn();
-      const queryRawMock = jest.fn().mockResolvedValue([{ documentId: "doc_project", indexedChunkCount: 0 }]);
 
       getPrismaMock.mockReturnValue({
         $queryRaw: queryRawMock,
@@ -1521,10 +1515,8 @@ describe("documentService", () => {
         ]
       });
 
-      expect(projectDocumentFindManyMock).toHaveBeenCalledWith(expect.objectContaining({
-        skip: 0,
-        take: 2
-      }));
+      expect(queryRawMock).toHaveBeenCalledTimes(1);
+      expect(projectDocumentFindManyMock).not.toHaveBeenCalled();
       expect(projectDocumentCountMock).not.toHaveBeenCalled();
     });
   });
@@ -2112,40 +2104,36 @@ describe("documentService", () => {
   describe("split document detail queries", () => {
     it("loads latest checklist run summary without selecting findings", async () => {
       const documentFindFirstMock = jest.fn().mockResolvedValue({ id: "doc_123" });
-      const checklistRunFindFirstMock = jest.fn().mockResolvedValue({
-        id: "run_123",
-        documentId: "doc_123",
-        userId: "user_123",
-        status: "COMPLETED",
-        failureReason: null,
-        totalQuestions: 2,
-        completedQuestions: 2,
-        verifiedFindingCount: 1,
-        missingEvidenceCount: 0,
-        citationSupportRate: 0.5,
-        averageConfidence: 0.8,
-        startedAt: new Date("2026-06-18T00:00:00.000Z"),
-        completedAt: new Date("2026-06-18T00:02:00.000Z"),
-        failedAt: null,
-        createdAt: new Date("2026-06-18T00:00:00.000Z"),
-        updatedAt: new Date("2026-06-18T00:02:00.000Z"),
-        template: {
-          id: "template_123",
-          key: "contract_review_standard",
-          name: "Contract Review - Standard",
-          version: 1
-        },
-        _count: {
-          findings: 2
+      const queryRawMock = jest.fn().mockResolvedValue([
+        {
+          id: "run_123",
+          documentId: "doc_123",
+          userId: "user_123",
+          status: "COMPLETED",
+          failureReason: null,
+          totalQuestions: 2,
+          completedQuestions: 2,
+          verifiedFindingCount: 1,
+          missingEvidenceCount: 0,
+          citationSupportRate: 0.5,
+          averageConfidence: 0.8,
+          startedAt: new Date("2026-06-18T00:00:00.000Z"),
+          completedAt: new Date("2026-06-18T00:02:00.000Z"),
+          failedAt: null,
+          createdAt: new Date("2026-06-18T00:00:00.000Z"),
+          updatedAt: new Date("2026-06-18T00:02:00.000Z"),
+          templateId: "template_123",
+          templateKey: "contract_review_standard",
+          templateName: "Contract Review - Standard",
+          templateVersion: 1,
+          findingCount: 2
         }
-      });
+      ]);
 
       getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
         document: {
           findFirst: documentFindFirstMock
-        },
-        checklistRun: {
-          findFirst: checklistRunFindFirstMock
         }
       } as unknown as ReturnType<typeof getPrisma>);
 
@@ -2166,96 +2154,72 @@ describe("documentService", () => {
           id: true
         }
       });
-      expect(checklistRunFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("findings");
+      expect(queryRawMock).toHaveBeenCalledTimes(1);
     });
 
     it("loads latest checklist workspace with a bounded first findings page", async () => {
       const documentFindFirstMock = jest.fn().mockResolvedValue({ id: "doc_123" });
-      const checklistRunFindFirstMock = jest.fn().mockResolvedValue({
-        id: "run_123",
-        documentId: "doc_123",
-        userId: "user_123",
-        status: "COMPLETED",
-        failureReason: null,
-        totalQuestions: 1,
-        completedQuestions: 1,
-        verifiedFindingCount: 1,
-        missingEvidenceCount: 0,
-        citationSupportRate: 1,
-        averageConfidence: 0.91,
-        startedAt: new Date("2026-06-18T00:00:00.000Z"),
-        completedAt: new Date("2026-06-18T00:02:00.000Z"),
-        failedAt: null,
-        createdAt: new Date("2026-06-18T00:00:00.000Z"),
-        updatedAt: new Date("2026-06-18T00:02:00.000Z"),
-        template: {
-          id: "template_123",
-          key: "contract_review_standard",
-          name: "Contract Review - Standard",
-          version: 1
-        },
-        _count: {
-          findings: 1
-        }
-      });
-      const checklistFindingFindManyMock = jest.fn().mockResolvedValue([
-        {
-          id: "finding_123",
-          status: "FOUND",
-          executionStatus: "COMPLETED",
-          riskLevel: "NONE",
-          answer: "Governing law is New York.",
-          rationale: null,
-          confidence: 0.91,
-          citationQuoteVerified: true,
-          evidenceMissing: false,
-          qualityIssues: [],
-          reviewerStatus: "PENDING",
-          reviewerNote: null,
-          reviewedBy: null,
-          reviewedAt: null,
-          createdAt: new Date("2026-06-18T00:00:00.000Z"),
-          updatedAt: new Date("2026-06-18T00:00:00.000Z"),
-          question: {
-            id: "question_123",
-            key: "governing_law",
-            label: "Governing law",
-            prompt: "Identify governing law.",
-            position: 1
-          },
-          citations: [
-            {
-              pageNumber: 4,
-              section: "Governing Law",
-              chunkPosition: 12
-            }
-          ],
-          _count: {
-            citations: 2
+      const queryRawMock = jest.fn()
+        .mockResolvedValueOnce([
+          {
+            id: "run_123",
+            documentId: "doc_123",
+            userId: "user_123",
+            status: "COMPLETED",
+            failureReason: null,
+            totalQuestions: 1,
+            completedQuestions: 1,
+            verifiedFindingCount: 1,
+            missingEvidenceCount: 0,
+            citationSupportRate: 1,
+            averageConfidence: 0.91,
+            startedAt: new Date("2026-06-18T00:00:00.000Z"),
+            completedAt: new Date("2026-06-18T00:02:00.000Z"),
+            failedAt: null,
+            createdAt: new Date("2026-06-18T00:00:00.000Z"),
+            updatedAt: new Date("2026-06-18T00:02:00.000Z"),
+            templateId: "template_123",
+            templateKey: "contract_review_standard",
+            templateName: "Contract Review - Standard",
+            templateVersion: 1,
+            findingCount: 1
           }
-        }
-      ]);
-      const checklistFindingCitationGroupByMock = jest.fn().mockResolvedValue([
-        {
-          findingId: "finding_123",
-          _count: {
-            _all: 1
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: "finding_123",
+            status: "FOUND",
+            executionStatus: "COMPLETED",
+            riskLevel: "NONE",
+            answer: "Governing law is New York.",
+            rationale: null,
+            confidence: 0.91,
+            citationQuoteVerified: true,
+            evidenceMissing: false,
+            qualityIssues: [],
+            reviewerStatus: "PENDING",
+            reviewerNote: null,
+            reviewedBy: null,
+            reviewedAt: null,
+            createdAt: new Date("2026-06-18T00:00:00.000Z"),
+            updatedAt: new Date("2026-06-18T00:00:00.000Z"),
+            questionId: "question_123",
+            questionKey: "governing_law",
+            questionLabel: "Governing law",
+            questionPrompt: "Identify governing law.",
+            questionPosition: 1,
+            citationCount: 2,
+            verifiedCitationCount: 1,
+            primaryPageNumber: 4,
+            primarySection: "Governing Law",
+            primaryChunkPosition: 12
           }
-        }
-      ]);
+        ]);
 
       getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
         document: {
           findFirst: documentFindFirstMock
-        },
-        checklistRun: {
-          findFirst: checklistRunFindFirstMock
-        },
-        checklistFinding: {
-          findMany: checklistFindingFindManyMock
-        },
-        checklistFindingCitation: {
-          groupBy: checklistFindingCitationGroupByMock
         }
       } as unknown as ReturnType<typeof getPrisma>);
 
@@ -2282,19 +2246,12 @@ describe("documentService", () => {
           ]
         }
       });
-      expect(checklistRunFindFirstMock.mock.calls[0]?.[0].select).not.toHaveProperty("findings");
-      expect(checklistFindingFindManyMock.mock.calls[0]?.[0]).toMatchObject({
-        where: {
-          runId: "run_123",
-          documentId: "doc_123"
-        },
-        take: 51
-      });
+      expect(queryRawMock).toHaveBeenCalledTimes(2);
     });
 
     it("lists checklist findings with bounded preview citations scoped to the owned document", async () => {
       const checklistRunFindFirstMock = jest.fn().mockResolvedValue({ id: "run_123" });
-      const checklistFindingFindManyMock = jest.fn().mockResolvedValue([
+      const queryRawMock = jest.fn().mockResolvedValue([
         {
           id: "finding_123",
           status: "FOUND",
@@ -2312,43 +2269,23 @@ describe("documentService", () => {
           reviewedAt: null,
           createdAt: new Date("2026-06-18T00:00:00.000Z"),
           updatedAt: new Date("2026-06-18T00:00:00.000Z"),
-          question: {
-            id: "question_123",
-            key: "governing_law",
-            label: "Governing law",
-            prompt: "Identify governing law.",
-            position: 1
-          },
-          citations: [
-            {
-              pageNumber: 4,
-              section: "Governing Law",
-              chunkPosition: 12
-            }
-          ],
-          _count: {
-            citations: 2
-          }
-        }
-      ]);
-      const checklistFindingCitationGroupByMock = jest.fn().mockResolvedValue([
-        {
-          findingId: "finding_123",
-          _count: {
-            _all: 1
-          }
+          questionId: "question_123",
+          questionKey: "governing_law",
+          questionLabel: "Governing law",
+          questionPrompt: "Identify governing law.",
+          questionPosition: 1,
+          citationCount: 2,
+          verifiedCitationCount: 1,
+          primaryPageNumber: 4,
+          primarySection: "Governing Law",
+          primaryChunkPosition: 12
         }
       ]);
 
       getPrismaMock.mockReturnValue({
+        $queryRaw: queryRawMock,
         checklistRun: {
           findFirst: checklistRunFindFirstMock
-        },
-        checklistFinding: {
-          findMany: checklistFindingFindManyMock
-        },
-        checklistFindingCitation: {
-          groupBy: checklistFindingCitationGroupByMock
         }
       } as unknown as ReturnType<typeof getPrisma>);
 
@@ -2384,39 +2321,7 @@ describe("documentService", () => {
           }
         }
       }));
-      expect(checklistFindingFindManyMock.mock.calls[0]?.[0]).toMatchObject({
-        where: {
-          runId: "run_123",
-          documentId: "doc_123"
-        },
-        take: 26,
-        select: {
-          citations: {
-            where: {
-              documentId: "doc_123"
-            },
-            take: 1
-          },
-          _count: {
-            select: {
-              citations: {
-                where: {
-                  documentId: "doc_123"
-                }
-              }
-            }
-          }
-        }
-      });
-      expect(checklistFindingCitationGroupByMock).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          findingId: {
-            in: ["finding_123"]
-          },
-          documentId: "doc_123",
-          verified: true
-        }
-      }));
+      expect(queryRawMock).toHaveBeenCalledTimes(1);
     });
 
     it("loads finding citations only through matching owned document and run scope", async () => {

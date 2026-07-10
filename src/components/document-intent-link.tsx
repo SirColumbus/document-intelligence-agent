@@ -4,24 +4,36 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { ComponentProps } from "react";
 
-type DocumentIntentLinkProps = Omit<ComponentProps<typeof Link>, "prefetch">;
+type DocumentIntentLinkProps = ComponentProps<typeof Link>;
 
-const prefetchedDocumentHrefs = new Set<string>();
+const DOCUMENT_PREFETCH_DEDUPE_MS = 60_000;
+
+const prefetchedDocumentHrefs = new Map<string, number>();
 
 export function clearDocumentIntentPrefetchCache(): void {
   prefetchedDocumentHrefs.clear();
 }
 
 export function prefetchDocumentHref(href: string, prefetch: (href: string) => void): void {
-  if (prefetchedDocumentHrefs.has(href)) {
+  const now = Date.now();
+  const lastPrefetchedAt = prefetchedDocumentHrefs.get(href);
+
+  if (lastPrefetchedAt !== undefined && now - lastPrefetchedAt < DOCUMENT_PREFETCH_DEDUPE_MS) {
     return;
   }
 
-  prefetchedDocumentHrefs.add(href);
+  prefetchedDocumentHrefs.set(href, now);
   prefetch(href);
 }
 
-export function DocumentIntentLink({ href, onFocus, onPointerDown, onPointerEnter, ...props }: DocumentIntentLinkProps): JSX.Element {
+export function DocumentIntentLink({
+  href,
+  onFocus,
+  onPointerDown,
+  onPointerEnter,
+  prefetch = true,
+  ...props
+}: DocumentIntentLinkProps): JSX.Element {
   const router = useRouter();
 
   function prefetchDocument(): void {
@@ -34,7 +46,7 @@ export function DocumentIntentLink({ href, onFocus, onPointerDown, onPointerEnte
     <Link
       {...props}
       href={href}
-      prefetch={false}
+      prefetch={prefetch}
       onFocus={(event) => {
         prefetchDocument();
         onFocus?.(event);

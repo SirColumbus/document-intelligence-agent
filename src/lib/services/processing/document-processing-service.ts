@@ -40,6 +40,8 @@ import {
 } from "@/lib/services/processing/document-metadata-extraction-queue-service";
 import { isTransientDatabaseError } from "@/lib/server/database-errors";
 import { logServerError, logServerInfo, type LogContext } from "@/lib/server/logger";
+import { completeWorkflowPhaseTiming, failWorkflowPhaseTiming } from "@/lib/timing";
+import type { AnthropicModelCallTelemetry, AnthropicModelOperation } from "@/lib/services/model-call-service";
 
 export type ProcessDocumentInput = {
   documentId: string;
@@ -368,6 +370,110 @@ function toDocumentProcessingPhaseTelemetry(metrics: ProcessingStageMetrics | un
   };
 }
 
+function getProviderTelemetryErrorCode(telemetry: AnthropicModelCallTelemetry): string {
+  return telemetry.providerStatus === null
+    ? "PROVIDER_REQUEST_FAILED"
+    : `PROVIDER_STATUS_${telemetry.providerStatus}`;
+}
+
+async function recordMetadataProviderTelemetry(input: {
+  userId: string;
+  documentId: string;
+  processingRunId: string;
+  telemetry: AnthropicModelCallTelemetry;
+  sequence: number;
+}): Promise<void> {
+  const now = new Date();
+  const capacityWaitMs = input.telemetry.slotWaitMs + input.telemetry.cooldownWaitMs;
+  const latencyStartedAt = new Date(now.getTime() - input.telemetry.providerLatencyMs);
+  const baseScope = {
+    userId: input.userId,
+    documentId: input.documentId,
+    processingRunId: input.processingRunId,
+    phaseType: "DOCUMENT_PROCESSING" as const,
+    provider: input.telemetry.provider,
+    model: input.telemetry.model
+  };
+  const dedupePrefix = `document:${input.documentId}:run:${input.processingRunId}:metadata:${input.telemetry.operation}:${input.sequence}`;
+
+  try {
+    if (capacityWaitMs > 0) {
+      await completeWorkflowPhaseTiming({
+        ...baseScope,
+        phaseName: `${input.telemetry.operation}:provider_slot_wait`,
+        startedAt: new Date(latencyStartedAt.getTime() - capacityWaitMs),
+        now: latencyStartedAt,
+        durationMs: capacityWaitMs,
+        documentCount: 1,
+        dedupeKey: `${dedupePrefix}:provider_slot_wait`
+      });
+    }
+
+    const latencyTiming = {
+      ...baseScope,
+      phaseName: `${input.telemetry.operation}:provider_latency`,
+      startedAt: latencyStartedAt,
+      now,
+      durationMs: input.telemetry.providerLatencyMs,
+      inputCount: input.telemetry.inputTokens,
+      outputCount: input.telemetry.outputTokens,
+      cacheCreationInputTokens: input.telemetry.cacheCreationInputTokens,
+      cacheReadInputTokens: input.telemetry.cacheReadInputTokens,
+      estimatedCostUsd: input.telemetry.estimatedCostUsd,
+      documentCount: 1,
+      dedupeKey: `${dedupePrefix}:provider_latency`
+    };
+
+    if (input.telemetry.status === "completed") {
+      await completeWorkflowPhaseTiming(latencyTiming);
+    } else {
+      await failWorkflowPhaseTiming({
+        ...latencyTiming,
+        error: null,
+        errorClass: "ModelProviderRequest",
+        errorCode: getProviderTelemetryErrorCode(input.telemetry)
+      });
+    }
+
+    await completeWorkflowPhaseTiming({
+      ...baseScope,
+      phaseName: `${input.telemetry.operation}:provider_retry_count`,
+      startedAt: now,
+      now,
+      durationMs: 0,
+      inputCount: input.telemetry.retryCount,
+      documentCount: 1,
+      dedupeKey: `${dedupePrefix}:provider_retry_count`
+    });
+  } catch (error) {
+    logServerError("Metadata extraction provider telemetry persistence failed.", error, {
+      documentId: input.documentId,
+      processingRunId: input.processingRunId,
+      operation: input.telemetry.operation,
+      provider: input.telemetry.provider,
+      model: input.telemetry.model
+    });
+  }
+}
+
+function createMetadataProviderTelemetryRecorder(input: {
+  userId: string;
+  documentId: string;
+  processingRunId: string;
+}): (telemetry: AnthropicModelCallTelemetry) => Promise<void> {
+  const sequenceByOperation = new Map<AnthropicModelOperation, number>();
+
+  return async (telemetry) => {
+    const sequence = (sequenceByOperation.get(telemetry.operation) ?? 0) + 1;
+    sequenceByOperation.set(telemetry.operation, sequence);
+    await recordMetadataProviderTelemetry({
+      ...input,
+      telemetry,
+      sequence
+    });
+  };
+}
+
 async function recordStartedDocumentProcessingPhaseTiming(input: {
   userId: string;
   documentId: string;
@@ -633,6 +739,12 @@ async function runOptionalMetadataExtraction(input: {
   documentTypeHint: DocumentType;
 }): Promise<void> {
   try {
+    const recordProviderTelemetry = createMetadataProviderTelemetryRecorder({
+      userId: input.userId,
+      documentId: input.documentId,
+      processingRunId: input.processingRunId
+    });
+
     await runProcessingStage({
       userId: input.userId,
       stage: "METADATA_EXTRACTION",
@@ -645,7 +757,8 @@ async function runOptionalMetadataExtraction(input: {
 
         const detectedDocumentType = await detectDocumentTypeFromText({
           rawText: input.rawText,
-          documentTypeHint: input.documentTypeHint
+          documentTypeHint: input.documentTypeHint,
+          onTelemetry: recordProviderTelemetry
         });
 
         const savedTypeDocument = await saveDocumentMetadataExtractionDocumentType({
@@ -662,7 +775,8 @@ async function runOptionalMetadataExtraction(input: {
         const structuredExtraction = await extractStructuredFieldsForDocumentType({
           rawText: input.rawText,
           documentType: detectedDocumentType,
-          documentTypeHint: input.documentTypeHint
+          documentTypeHint: input.documentTypeHint,
+          onTelemetry: recordProviderTelemetry
         });
 
         const savedExtractionDocument = await saveDocumentMetadataExtraction({

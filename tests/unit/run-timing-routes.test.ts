@@ -187,7 +187,7 @@ function buildQueueBacklog(): QueueBacklogResponse {
 
 beforeEach(() => {
   requireCurrentUserMock.mockReset();
-  requireCurrentUserMock.mockResolvedValue({ id: "user_123", email: "owner@example.com" });
+  requireCurrentUserMock.mockResolvedValue({ id: "user_123", email: "owner@example.com", app_metadata: { role: "admin" } });
   logServerErrorMock.mockReset();
   getDocumentChecklistRunTimingSummaryMock.mockReset();
   getDocumentChecklistRunTimingSummaryMock.mockResolvedValue(buildDocumentTiming());
@@ -289,6 +289,28 @@ describe("run timing routes", () => {
 
     expect(response.status).toBe(401);
     expect(body.code).toBe("UNAUTHORIZED");
+    expect(getProjectChecklistRunTimingSummaryMock).not.toHaveBeenCalled();
+  });
+
+  it("requires admin access before returning operational timing details", async () => {
+    requireCurrentUserMock.mockResolvedValue({ id: "user_123", email: "owner@example.com", app_metadata: { role: "member" } });
+
+    const response = await GET_PROJECT_TIMING({} as Request, projectTimingContext());
+    const body = (await response.json()) as { code?: string };
+
+    expect(response.status).toBe(403);
+    expect(body.code).toBe("FORBIDDEN");
+    expect(getProjectChecklistRunTimingSummaryMock).not.toHaveBeenCalled();
+  });
+
+  it("does not accept non-canonical admin metadata aliases for operational timing", async () => {
+    requireCurrentUserMock.mockResolvedValue({ id: "user_123", email: "owner@example.com", app_metadata: { admin: true, roles: ["admin"] } });
+
+    const response = await GET_PROJECT_TIMING({} as Request, projectTimingContext());
+    const body = (await response.json()) as { code?: string };
+
+    expect(response.status).toBe(403);
+    expect(body.code).toBe("FORBIDDEN");
     expect(getProjectChecklistRunTimingSummaryMock).not.toHaveBeenCalled();
   });
 

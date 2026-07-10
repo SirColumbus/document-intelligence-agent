@@ -2,6 +2,11 @@ import { Buffer } from "buffer";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
 import type {
+  ChecklistFindingExecutionStatus,
+  ChecklistFindingStatus,
+  ChecklistReviewerStatus,
+  ChecklistRiskLevel,
+  ChecklistRunStatus,
   Document,
   DocumentType,
   DocumentProcessingStageStatus,
@@ -190,10 +195,6 @@ const PROJECT_DOCUMENT_LIST_SELECT = {
   }
 } as const satisfies Prisma.ProjectDocumentSelect;
 
-type ProjectDocumentListRecord = Prisma.ProjectDocumentGetPayload<{
-  select: typeof PROJECT_DOCUMENT_LIST_SELECT;
-}>;
-
 type DocumentProjectMembershipSource = {
   projectMemberships: readonly {
     project: ProjectReference;
@@ -357,89 +358,29 @@ type DocumentChecklistRunRecord = Prisma.ChecklistRunGetPayload<{
   select: typeof DOCUMENT_CHECKLIST_RUN_SELECT;
 }>;
 
-const DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT = {
-  id: true,
-  documentId: true,
-  userId: true,
-  status: true,
-  failureReason: true,
-  totalQuestions: true,
-  completedQuestions: true,
-  verifiedFindingCount: true,
-  missingEvidenceCount: true,
-  citationSupportRate: true,
-  averageConfidence: true,
-  startedAt: true,
-  completedAt: true,
-  failedAt: true,
-  createdAt: true,
-  updatedAt: true,
-  template: {
-    select: {
-      id: true,
-      key: true,
-      name: true,
-      version: true
-    }
-  },
-  _count: {
-    select: {
-      findings: true
-    }
-  }
-} as const satisfies Prisma.ChecklistRunSelect;
-
-type DocumentChecklistRunSummaryRecord = Prisma.ChecklistRunGetPayload<{
-  select: typeof DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT;
-}>;
-
-const DOCUMENT_CHECKLIST_FINDING_LIST_SELECT = {
-  id: true,
-  status: true,
-  executionStatus: true,
-  riskLevel: true,
-  answer: true,
-  rationale: true,
-  confidence: true,
-  citationQuoteVerified: true,
-  evidenceMissing: true,
-  qualityIssues: true,
-  reviewerStatus: true,
-  reviewerNote: true,
-  reviewedBy: true,
-  reviewedAt: true,
-  createdAt: true,
-  updatedAt: true,
-  question: {
-    select: {
-      id: true,
-      key: true,
-      label: true,
-      prompt: true,
-      position: true
-    }
-  },
-  citations: {
-    orderBy: {
-      citationIndex: "asc"
-    },
-    take: 1,
-    select: {
-      pageNumber: true,
-      section: true,
-      chunkPosition: true
-    }
-  },
-  _count: {
-    select: {
-      citations: true
-    }
-  }
-} as const satisfies Prisma.ChecklistFindingSelect;
-
-type DocumentChecklistFindingListRecord = Prisma.ChecklistFindingGetPayload<{
-  select: typeof DOCUMENT_CHECKLIST_FINDING_LIST_SELECT;
-}>;
+type DocumentChecklistRunSummaryRow = {
+  id: string;
+  documentId: string;
+  userId: string;
+  status: string;
+  failureReason: string | null;
+  totalQuestions: number;
+  completedQuestions: number;
+  verifiedFindingCount: number;
+  missingEvidenceCount: number;
+  citationSupportRate: number | null;
+  averageConfidence: number | null;
+  startedAt: Date | string;
+  completedAt: Date | string | null;
+  failedAt: Date | string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+  templateId: string;
+  templateKey: string;
+  templateName: string;
+  templateVersion: number;
+  findingCount: bigint | number | string | null;
+};
 
 const DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT = {
   id: true,
@@ -456,6 +397,35 @@ const DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT = {
 type DocumentChecklistFindingCitationRecord = Prisma.ChecklistFindingCitationGetPayload<{
   select: typeof DOCUMENT_CHECKLIST_FINDING_CITATION_SELECT;
 }>;
+
+type DocumentChecklistFindingListRow = {
+  id: string;
+  status: string;
+  executionStatus: string;
+  riskLevel: string;
+  answer: string;
+  rationale: string | null;
+  confidence: number | null;
+  citationQuoteVerified: boolean;
+  evidenceMissing: boolean;
+  qualityIssues: Prisma.JsonValue | null;
+  reviewerStatus: string;
+  reviewerNote: string | null;
+  reviewedBy: string | null;
+  reviewedAt: Date | string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+  questionId: string;
+  questionKey: string;
+  questionLabel: string;
+  questionPrompt: string;
+  questionPosition: number;
+  citationCount: bigint | number | string | null;
+  verifiedCitationCount: bigint | number | string | null;
+  primaryPageNumber: number | null;
+  primarySection: string | null;
+  primaryChunkPosition: number | null;
+};
 
 const DOCUMENT_WORKSPACE_SHELL_SELECT = {
   id: true,
@@ -515,6 +485,34 @@ type DashboardIndexedChunkCountRow = {
   indexedChunkCount: bigint | number | string | null;
 };
 
+type ProjectDocumentSummaryBaseRow = {
+  documentId: string;
+  fileName: string;
+  displayName: string;
+  status: string;
+  updatedAt: Date | string;
+  failureReason: string | null;
+  pageCount: number | null;
+  processingRunId: string | null;
+  chunkCount: bigint | number | string | null;
+  indexedChunkCount: bigint | number | string | null;
+  processingStages: unknown;
+};
+
+type ProjectDocumentProcessingStageRow = {
+  documentId: string;
+  processingRunId: string;
+  stage: string;
+  status: string;
+  metrics: Prisma.JsonValue | null;
+  failureReason: string | null;
+  startedAt: Date | string | null;
+  completedAt: Date | string | null;
+  failedAt: Date | string | null;
+  heartbeatAt: Date | string | null;
+  updatedAt: Date | string;
+};
+
 type DocumentProcessingStageRecord = Prisma.DocumentProcessingStageGetPayload<{
   select: typeof DOCUMENT_PROCESSING_STAGE_SELECT;
 }>;
@@ -540,6 +538,19 @@ type DocumentProcessingStateSource = {
   pageCount?: number | null;
   processingRunId?: string | null;
   processingStages?: DocumentProcessingStageRecord[];
+};
+
+type ProjectDocumentListSource = {
+  document: DocumentProcessingStateSource & {
+    id: string;
+    fileName: string;
+    displayName: string;
+    status: DocumentStatus;
+    updatedAt: Date;
+    _count: {
+      chunks: number;
+    };
+  };
 };
 
 export type ProcessingClaim = {
@@ -951,7 +962,7 @@ function getDocumentProjectReference(document: DocumentProjectMembershipSource):
 }
 
 function toProjectDocumentListItem(
-  membership: ProjectDocumentListRecord,
+  membership: ProjectDocumentListSource,
   indexedChunkCountsByDocumentId: ReadonlyMap<string, number>
 ): ProjectDocumentListItem {
   const indexedChunkCount = indexedChunkCountsByDocumentId.get(membership.document.id) ?? 0;
@@ -1089,8 +1100,171 @@ function normalizeDatabaseCount(value: bigint | number | string | null): number 
   return 0;
 }
 
+const DOCUMENT_STATUS_VALUES = ["PENDING", "PROCESSING", "EXTRACTED", "FAILED"] as const satisfies readonly DocumentStatus[];
+const DOCUMENT_PROCESSING_STAGE_STATUS_VALUES = ["PENDING", "RUNNING", "COMPLETED", "FAILED", "SKIPPED"] as const satisfies readonly DocumentProcessingStageStatus[];
+const CHECKLIST_RUN_STATUS_VALUES = ["RUNNING", "COMPLETED", "FAILED"] as const satisfies readonly ChecklistRunStatus[];
+const CHECKLIST_FINDING_STATUS_VALUES = ["FOUND", "AT_RISK", "NEEDS_REVIEW", "NOT_FOUND"] as const satisfies readonly ChecklistFindingStatus[];
+const CHECKLIST_FINDING_EXECUTION_STATUS_VALUES = ["COMPLETED", "FAILED"] as const satisfies readonly ChecklistFindingExecutionStatus[];
+const CHECKLIST_RISK_LEVEL_VALUES = ["NONE", "LOW", "MEDIUM", "HIGH", "UNKNOWN"] as const satisfies readonly ChecklistRiskLevel[];
+const CHECKLIST_REVIEWER_STATUS_VALUES = ["PENDING", "APPROVED", "REJECTED", "NEEDS_REVIEW"] as const satisfies readonly ChecklistReviewerStatus[];
+
+function normalizeSqlDate(value: Date | string): Date {
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) {
+    throw new Error("Database returned an invalid timestamp.");
+  }
+
+  return date;
+}
+
+function normalizeNullableSqlDate(value: Date | string | null): Date | null {
+  return value === null ? null : normalizeSqlDate(value);
+}
+
+function normalizeDocumentStatus(value: string): DocumentStatus {
+  if (DOCUMENT_STATUS_VALUES.includes(value as DocumentStatus)) {
+    return value as DocumentStatus;
+  }
+
+  throw new Error("Database returned an invalid document status.");
+}
+
+function normalizeDocumentProcessingStageType(value: string): DocumentProcessingStageType {
+  if (PROCESSING_STAGE_ORDER.includes(value as DocumentProcessingStageType)) {
+    return value as DocumentProcessingStageType;
+  }
+
+  throw new Error("Database returned an invalid document processing stage.");
+}
+
+function normalizeDocumentProcessingStageStatus(value: string): DocumentProcessingStageStatus {
+  if (DOCUMENT_PROCESSING_STAGE_STATUS_VALUES.includes(value as DocumentProcessingStageStatus)) {
+    return value as DocumentProcessingStageStatus;
+  }
+
+  throw new Error("Database returned an invalid document processing stage status.");
+}
+
+function normalizeChecklistRunStatus(value: string): ChecklistRunStatus {
+  if (CHECKLIST_RUN_STATUS_VALUES.includes(value as ChecklistRunStatus)) {
+    return value as ChecklistRunStatus;
+  }
+
+  throw new Error("Database returned an invalid checklist run status.");
+}
+
+function normalizeChecklistFindingStatus(value: string): ChecklistFindingStatus {
+  if (CHECKLIST_FINDING_STATUS_VALUES.includes(value as ChecklistFindingStatus)) {
+    return value as ChecklistFindingStatus;
+  }
+
+  throw new Error("Database returned an invalid checklist finding status.");
+}
+
+function normalizeChecklistFindingExecutionStatus(value: string): ChecklistFindingExecutionStatus {
+  if (CHECKLIST_FINDING_EXECUTION_STATUS_VALUES.includes(value as ChecklistFindingExecutionStatus)) {
+    return value as ChecklistFindingExecutionStatus;
+  }
+
+  throw new Error("Database returned an invalid checklist finding execution status.");
+}
+
+function normalizeChecklistRiskLevel(value: string): ChecklistRiskLevel {
+  if (CHECKLIST_RISK_LEVEL_VALUES.includes(value as ChecklistRiskLevel)) {
+    return value as ChecklistRiskLevel;
+  }
+
+  throw new Error("Database returned an invalid checklist risk level.");
+}
+
+function normalizeChecklistReviewerStatus(value: string): ChecklistReviewerStatus {
+  if (CHECKLIST_REVIEWER_STATUS_VALUES.includes(value as ChecklistReviewerStatus)) {
+    return value as ChecklistReviewerStatus;
+  }
+
+  throw new Error("Database returned an invalid checklist reviewer status.");
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isJsonValue(value: unknown): value is Prisma.JsonValue {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    return true;
+  }
+
+  if (Array.isArray(value)) {
+    return value.every(isJsonValue);
+  }
+
+  if (isRecord(value)) {
+    return Object.values(value).every(isJsonValue);
+  }
+
+  return false;
+}
+
+function readRequiredStringProperty(value: Record<string, unknown>, key: string): string {
+  const property = value[key];
+  if (typeof property !== "string" || property.trim().length === 0) {
+    throw new Error("Database returned an invalid document processing stage payload.");
+  }
+
+  return property;
+}
+
+function readNullableStringProperty(value: Record<string, unknown>, key: string): string | null {
+  const property = value[key];
+  if (property === null || property === undefined) {
+    return null;
+  }
+
+  if (typeof property !== "string") {
+    throw new Error("Database returned an invalid document processing stage payload.");
+  }
+
+  return property;
+}
+
+function readRequiredDateProperty(value: Record<string, unknown>, key: string): Date | string {
+  const property = value[key];
+  if (!(property instanceof Date) && typeof property !== "string") {
+    throw new Error("Database returned an invalid document processing stage timestamp.");
+  }
+
+  return property;
+}
+
+function readNullableDateProperty(value: Record<string, unknown>, key: string): Date | string | null {
+  const property = value[key];
+  if (property === null || property === undefined) {
+    return null;
+  }
+
+  if (!(property instanceof Date) && typeof property !== "string") {
+    throw new Error("Database returned an invalid document processing stage timestamp.");
+  }
+
+  return property;
+}
+
+function readNullableJsonProperty(value: Record<string, unknown>, key: string): Prisma.JsonValue | null {
+  const property = value[key];
+  if (property === undefined) {
+    return null;
+  }
+
+  if (!isJsonValue(property)) {
+    throw new Error("Database returned an invalid document processing stage metrics payload.");
+  }
+
+  return property;
 }
 
 function normalizeMetricNumber(value: unknown): number | undefined {
@@ -2378,6 +2552,68 @@ export async function listDocumentSummariesForUser(userId: string, filters: Docu
   };
 }
 
+function toProjectDocumentProcessingStage(row: ProjectDocumentProcessingStageRow): DocumentProcessingStageRecord {
+  return {
+    processingRunId: row.processingRunId,
+    stage: normalizeDocumentProcessingStageType(row.stage),
+    status: normalizeDocumentProcessingStageStatus(row.status),
+    metrics: row.metrics,
+    failureReason: row.failureReason,
+    startedAt: normalizeNullableSqlDate(row.startedAt),
+    completedAt: normalizeNullableSqlDate(row.completedAt),
+    failedAt: normalizeNullableSqlDate(row.failedAt),
+    heartbeatAt: normalizeNullableSqlDate(row.heartbeatAt),
+    updatedAt: normalizeSqlDate(row.updatedAt)
+  };
+}
+
+function toProjectDocumentProcessingStageRow(documentId: string, value: unknown): ProjectDocumentProcessingStageRow {
+  if (!isRecord(value)) {
+    throw new Error("Database returned an invalid document processing stage payload.");
+  }
+
+  return {
+    documentId,
+    processingRunId: readRequiredStringProperty(value, "processingRunId"),
+    stage: readRequiredStringProperty(value, "stage"),
+    status: readRequiredStringProperty(value, "status"),
+    metrics: readNullableJsonProperty(value, "metrics"),
+    failureReason: readNullableStringProperty(value, "failureReason"),
+    startedAt: readNullableDateProperty(value, "startedAt"),
+    completedAt: readNullableDateProperty(value, "completedAt"),
+    failedAt: readNullableDateProperty(value, "failedAt"),
+    heartbeatAt: readNullableDateProperty(value, "heartbeatAt"),
+    updatedAt: readRequiredDateProperty(value, "updatedAt")
+  };
+}
+
+function readProjectDocumentProcessingStages(row: ProjectDocumentSummaryBaseRow): DocumentProcessingStageRecord[] {
+  if (!Array.isArray(row.processingStages)) {
+    throw new Error("Database returned an invalid document processing stage list.");
+  }
+
+  return row.processingStages.map((stage) => toProjectDocumentProcessingStage(toProjectDocumentProcessingStageRow(row.documentId, stage)));
+}
+
+function toProjectDocumentListSource(row: ProjectDocumentSummaryBaseRow): ProjectDocumentListSource {
+  return {
+    document: {
+      id: row.documentId,
+      fileName: row.fileName,
+      displayName: row.displayName,
+      status: normalizeDocumentStatus(row.status),
+      failureReason: row.failureReason,
+      pageCount: row.pageCount,
+      processingRunId: row.processingRunId,
+      processingStages: readProjectDocumentProcessingStages(row),
+      updatedAt: normalizeSqlDate(row.updatedAt),
+      _count: {
+        chunks: normalizeDatabaseCount(row.chunkCount)
+      }
+    }
+  };
+}
+
 export async function listProjectDocumentSummariesForUser(
   userId: string,
   projectId: string,
@@ -2393,19 +2629,85 @@ export async function listProjectDocumentSummariesForUser(
   const includeTotalCount = filters.includeTotalCount ?? true;
 
   if (!includeTotalCount) {
-    const records = await prisma.projectDocument.findMany({
-      where,
-      select: PROJECT_DOCUMENT_LIST_SELECT,
-      orderBy: { createdAt: "desc" },
-      skip,
-      take: take + 1
-    });
-    const hasNextPage = records.length > take;
-    const visibleRecords = records.slice(0, take);
-    const indexedChunkCountsByDocumentId = await getDashboardIndexedChunkCountsForDocuments(
-      visibleRecords.map((membership) => membership.document.id)
+    const rows = await prisma.$queryRaw<ProjectDocumentSummaryBaseRow[]>`
+      SELECT
+        d."id" AS "documentId",
+        d."fileName",
+        d."displayName",
+        d."status"::text AS "status",
+        d."updatedAt",
+        d."failureReason",
+        d."pageCount",
+        d."processingRunId",
+        COALESCE(chunk_counts."chunkCount", 0) AS "chunkCount",
+        COALESCE(chunk_counts."indexedChunkCount", 0) AS "indexedChunkCount",
+        COALESCE(stage_rows."processingStages", '[]'::jsonb) AS "processingStages"
+      FROM "ProjectDocument" pd
+      INNER JOIN "Project" p
+        ON p."id" = pd."projectId"
+        AND p."userId" = ${userId}
+        AND p."isImplicit" = false
+        AND p."archivedAt" IS NULL
+      INNER JOIN "Document" d
+        ON d."id" = pd."documentId"
+        AND d."userId" = ${userId}
+        AND d."archivedAt" IS NULL
+      LEFT JOIN LATERAL (
+        SELECT
+          count(*) AS "chunkCount",
+          count(*) FILTER (WHERE dc."embedding" IS NOT NULL) AS "indexedChunkCount"
+        FROM "DocumentChunk" dc
+        WHERE dc."documentId" = d."id"
+      ) chunk_counts ON true
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'processingRunId', ranked_stages."processingRunId",
+            'stage', ranked_stages."stage"::text,
+            'status', ranked_stages."status"::text,
+            'metrics', ranked_stages."metrics",
+            'failureReason', ranked_stages."failureReason",
+            'startedAt', ranked_stages."startedAt",
+            'completedAt', ranked_stages."completedAt",
+            'failedAt', ranked_stages."failedAt",
+            'heartbeatAt', ranked_stages."heartbeatAt",
+            'updatedAt', ranked_stages."updatedAt"
+          )
+          ORDER BY ranked_stages."updatedAt" DESC, ranked_stages."createdAt" DESC
+        ) AS "processingStages"
+        FROM (
+          SELECT
+            dps."processingRunId",
+            dps."stage",
+            dps."status",
+            dps."metrics",
+            dps."failureReason",
+            dps."startedAt",
+            dps."completedAt",
+            dps."failedAt",
+            dps."heartbeatAt",
+            dps."updatedAt",
+            dps."createdAt"
+          FROM "DocumentProcessingStage" dps
+          WHERE dps."documentId" = d."id"
+          ORDER BY dps."updatedAt" DESC, dps."createdAt" DESC
+          LIMIT ${PROCESSING_STAGE_ORDER.length * 2}
+        ) ranked_stages
+      ) stage_rows ON true
+      WHERE pd."userId" = ${userId}
+        AND pd."projectId" = ${projectId}
+      ORDER BY pd."createdAt" DESC
+      OFFSET ${skip}
+      LIMIT ${take + 1}
+    `;
+    const hasNextPage = rows.length > take;
+    const visibleRows = rows.slice(0, take);
+    const indexedChunkCountsByDocumentId = new Map(
+      visibleRows.map((row) => [row.documentId, normalizeDatabaseCount(row.indexedChunkCount)] as const)
     );
-    const documents = visibleRecords.map((membership) => toProjectDocumentListItem(membership, indexedChunkCountsByDocumentId));
+    const documents = visibleRows.map((row) =>
+      toProjectDocumentListItem(toProjectDocumentListSource(row), indexedChunkCountsByDocumentId)
+    );
 
     return {
       documents,
@@ -2792,15 +3094,15 @@ function toChecklistRunDetails(run: DocumentChecklistRunRecord): ChecklistRunDet
   };
 }
 
-function toChecklistRunSummary(run: DocumentChecklistRunSummaryRecord): ChecklistRunSummary {
+function toChecklistRunSummaryFromRow(run: DocumentChecklistRunSummaryRow): ChecklistRunSummary {
   return {
     id: run.id,
     documentId: run.documentId,
-    templateId: run.template.id,
-    templateKey: run.template.key,
-    templateName: run.template.name,
-    templateVersion: run.template.version,
-    status: run.status,
+    templateId: run.templateId,
+    templateKey: run.templateKey,
+    templateName: run.templateName,
+    templateVersion: run.templateVersion,
+    status: normalizeChecklistRunStatus(run.status),
     failureReason: run.failureReason,
     totalQuestions: run.totalQuestions,
     completedQuestions: run.completedQuestions,
@@ -2808,52 +3110,64 @@ function toChecklistRunSummary(run: DocumentChecklistRunSummaryRecord): Checklis
     missingEvidenceCount: run.missingEvidenceCount,
     citationSupportRate: run.citationSupportRate,
     averageConfidence: run.averageConfidence,
-    startedAt: run.startedAt.toISOString(),
-    completedAt: run.completedAt?.toISOString() ?? null,
-    failedAt: run.failedAt?.toISOString() ?? null,
-    createdAt: run.createdAt.toISOString(),
-    updatedAt: run.updatedAt.toISOString(),
-    findingCount: run._count.findings
+    startedAt: normalizeSqlDate(run.startedAt).toISOString(),
+    completedAt: normalizeNullableSqlDate(run.completedAt)?.toISOString() ?? null,
+    failedAt: normalizeNullableSqlDate(run.failedAt)?.toISOString() ?? null,
+    createdAt: normalizeSqlDate(run.createdAt).toISOString(),
+    updatedAt: normalizeSqlDate(run.updatedAt).toISOString(),
+    findingCount: normalizeDatabaseCount(run.findingCount)
   };
 }
 
-function toChecklistFindingListItem(
-  finding: DocumentChecklistFindingListRecord,
-  verifiedCitationCount: number
-): ChecklistFindingListItem {
-  const primaryCitation = finding.citations[0] ?? null;
+function toChecklistFindingPrimaryCitation(
+  finding: DocumentChecklistFindingListRow
+): ChecklistFindingListItem["primaryCitation"] {
+  const hasPrimaryCitation =
+    finding.primaryPageNumber !== null ||
+    finding.primarySection !== null ||
+    finding.primaryChunkPosition !== null;
+
+  if (!hasPrimaryCitation) {
+    return null;
+  }
+
+  if (finding.primaryChunkPosition === null) {
+    throw new Error("Database returned an invalid checklist citation preview.");
+  }
 
   return {
+    pageNumber: finding.primaryPageNumber,
+    section: finding.primarySection,
+    chunkPosition: finding.primaryChunkPosition
+  };
+}
+
+function toChecklistFindingListItemFromRow(finding: DocumentChecklistFindingListRow): ChecklistFindingListItem {
+  return {
     id: finding.id,
-    questionId: finding.question.id,
-    questionKey: finding.question.key,
-    questionLabel: finding.question.label,
-    questionPrompt: finding.question.prompt,
-    questionPosition: finding.question.position,
-    status: finding.status,
-    executionStatus: finding.executionStatus,
-    riskLevel: finding.riskLevel,
+    questionId: finding.questionId,
+    questionKey: finding.questionKey,
+    questionLabel: finding.questionLabel,
+    questionPrompt: finding.questionPrompt,
+    questionPosition: finding.questionPosition,
+    status: normalizeChecklistFindingStatus(finding.status),
+    executionStatus: normalizeChecklistFindingExecutionStatus(finding.executionStatus),
+    riskLevel: normalizeChecklistRiskLevel(finding.riskLevel),
     answer: finding.answer,
     rationale: finding.rationale,
     confidence: finding.confidence,
     citationQuoteVerified: finding.citationQuoteVerified,
     evidenceMissing: finding.evidenceMissing,
-    qualityIssues: qualityIssuesFromJson(finding.qualityIssues),
-    reviewerStatus: finding.reviewerStatus,
+    qualityIssues: qualityIssuesFromJson(finding.qualityIssues ?? []),
+    reviewerStatus: normalizeChecklistReviewerStatus(finding.reviewerStatus),
     reviewerNote: finding.reviewerNote,
     reviewedBy: finding.reviewedBy,
-    reviewedAt: finding.reviewedAt?.toISOString() ?? null,
-    createdAt: finding.createdAt.toISOString(),
-    updatedAt: finding.updatedAt.toISOString(),
-    citationCount: finding._count.citations,
-    verifiedCitationCount,
-    primaryCitation: primaryCitation
-      ? {
-          pageNumber: primaryCitation.pageNumber,
-          section: primaryCitation.section,
-          chunkPosition: primaryCitation.chunkPosition
-        }
-      : null
+    reviewedAt: normalizeNullableSqlDate(finding.reviewedAt)?.toISOString() ?? null,
+    createdAt: normalizeSqlDate(finding.createdAt).toISOString(),
+    updatedAt: normalizeSqlDate(finding.updatedAt).toISOString(),
+    citationCount: normalizeDatabaseCount(finding.citationCount),
+    verifiedCitationCount: normalizeDatabaseCount(finding.verifiedCitationCount),
+    primaryCitation: toChecklistFindingPrimaryCitation(finding)
   };
 }
 
@@ -3151,41 +3465,84 @@ export async function getOwnedDocumentProcessingStatus(documentId: string, userI
   return toDocumentWorkspaceStatus(document);
 }
 
+async function findLatestChecklistRunSummaryForDocument(
+  prisma: PrismaClient,
+  input: {
+    documentId: string;
+    userId: string;
+  }
+): Promise<ChecklistRunSummary | null> {
+  const rows = await prisma.$queryRaw<DocumentChecklistRunSummaryRow[]>(Prisma.sql`
+    SELECT
+      run.id,
+      run."documentId" AS "documentId",
+      run."userId" AS "userId",
+      run.status::text AS status,
+      run."failureReason" AS "failureReason",
+      run."totalQuestions" AS "totalQuestions",
+      run."completedQuestions" AS "completedQuestions",
+      run."verifiedFindingCount" AS "verifiedFindingCount",
+      run."missingEvidenceCount" AS "missingEvidenceCount",
+      run."citationSupportRate" AS "citationSupportRate",
+      run."averageConfidence" AS "averageConfidence",
+      run."startedAt" AS "startedAt",
+      run."completedAt" AS "completedAt",
+      run."failedAt" AS "failedAt",
+      run."createdAt" AS "createdAt",
+      run."updatedAt" AS "updatedAt",
+      template.id AS "templateId",
+      template.key AS "templateKey",
+      template.name AS "templateName",
+      template.version AS "templateVersion",
+      COALESCE(finding_counts."findingCount", 0) AS "findingCount"
+    FROM "ChecklistRun" AS run
+    INNER JOIN "ChecklistTemplate" AS template
+      ON template.id = run."templateId"
+    LEFT JOIN LATERAL (
+      SELECT COUNT(*)::int AS "findingCount"
+      FROM "ChecklistFinding" AS finding
+      WHERE finding."runId" = run.id
+        AND finding."documentId" = run."documentId"
+    ) AS finding_counts ON true
+    WHERE run."documentId" = ${input.documentId}
+      AND run."userId" = ${input.userId}
+    ORDER BY run."createdAt" DESC
+    LIMIT 1
+  `);
+
+  return rows[0] ? toChecklistRunSummaryFromRow(rows[0]) : null;
+}
+
 export async function getOwnedLatestChecklistRunSummary(
   documentId: string,
   userId: string
 ): Promise<LatestChecklistRunSummaryResponse> {
   const prisma = getPrisma();
 
-  const document = await prisma.document.findFirst({
-    where: {
-      id: documentId,
-      userId,
-      archivedAt: null
-    },
-    select: {
-      id: true
-    }
-  });
+  const [document, run] = await Promise.all([
+    prisma.document.findFirst({
+      where: {
+        id: documentId,
+        userId,
+        archivedAt: null
+      },
+      select: {
+        id: true
+      }
+    }),
+    findLatestChecklistRunSummaryForDocument(prisma, {
+      documentId,
+      userId
+    })
+  ]);
 
   if (!document) {
     throw notFound("Document");
   }
 
-  const run = await prisma.checklistRun.findFirst({
-    where: {
-      documentId,
-      userId
-    },
-    orderBy: {
-      createdAt: "desc"
-    },
-    select: DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT
-  });
-
   return {
     documentId,
-    run: run ? toChecklistRunSummary(run) : null
+    run
   };
 }
 
@@ -3199,81 +3556,84 @@ async function listChecklistRunFindingsForRun(
   }
 ): Promise<ChecklistFindingListResponse> {
   const take = normalizeChecklistFindingListTake(input.take);
-
-  const records = await prisma.checklistFinding.findMany({
-    where: {
-      runId: input.runId,
-      documentId: input.documentId
-    },
-    orderBy: [
-      {
-        question: {
-          position: "asc"
-        }
-      },
-      {
-        id: "asc"
-      }
-    ],
-    cursor: input.cursor ? { id: input.cursor } : undefined,
-    skip: input.cursor ? 1 : 0,
-    take: take + 1,
-    select: {
-      ...DOCUMENT_CHECKLIST_FINDING_LIST_SELECT,
-      citations: {
-        where: {
-          documentId: input.documentId
-        },
-        orderBy: {
-          citationIndex: "asc"
-        },
-        take: 1,
-        select: {
-          pageNumber: true,
-          section: true,
-          chunkPosition: true
-        }
-      },
-      _count: {
-        select: {
-          citations: {
-            where: {
-              documentId: input.documentId
-            }
-          }
-        }
-      }
-    }
-  });
+  const cursorFilter = input.cursor
+    ? Prisma.sql`
+        AND (question.position, finding.id) > (
+          SELECT cursor_question.position, cursor_finding.id
+          FROM "ChecklistFinding" AS cursor_finding
+          INNER JOIN "ChecklistQuestion" AS cursor_question
+            ON cursor_question.id = cursor_finding."questionId"
+          WHERE cursor_finding.id = ${input.cursor}
+            AND cursor_finding."runId" = ${input.runId}
+            AND cursor_finding."documentId" = ${input.documentId}
+          LIMIT 1
+        )
+      `
+    : Prisma.empty;
+  const records = await prisma.$queryRaw<DocumentChecklistFindingListRow[]>(Prisma.sql`
+    SELECT
+      finding.id,
+      finding.status::text AS status,
+      finding."executionStatus"::text AS "executionStatus",
+      finding."riskLevel"::text AS "riskLevel",
+      finding.answer,
+      finding.rationale,
+      finding.confidence,
+      finding."citationQuoteVerified" AS "citationQuoteVerified",
+      finding."evidenceMissing" AS "evidenceMissing",
+      finding."qualityIssues" AS "qualityIssues",
+      finding."reviewerStatus"::text AS "reviewerStatus",
+      finding."reviewerNote" AS "reviewerNote",
+      finding."reviewedBy" AS "reviewedBy",
+      finding."reviewedAt" AS "reviewedAt",
+      finding."createdAt" AS "createdAt",
+      finding."updatedAt" AS "updatedAt",
+      question.id AS "questionId",
+      question.key AS "questionKey",
+      question.label AS "questionLabel",
+      question.prompt AS "questionPrompt",
+      question.position AS "questionPosition",
+      COALESCE(citation_counts."citationCount", 0) AS "citationCount",
+      COALESCE(citation_counts."verifiedCitationCount", 0) AS "verifiedCitationCount",
+      primary_citation."pageNumber" AS "primaryPageNumber",
+      primary_citation.section AS "primarySection",
+      primary_citation."chunkPosition" AS "primaryChunkPosition"
+    FROM "ChecklistFinding" AS finding
+    INNER JOIN "ChecklistQuestion" AS question
+      ON question.id = finding."questionId"
+    LEFT JOIN LATERAL (
+      SELECT
+        citation."pageNumber",
+        citation.section,
+        citation."chunkPosition"
+      FROM "ChecklistFindingCitation" AS citation
+      WHERE citation."findingId" = finding.id
+        AND citation."documentId" = ${input.documentId}
+      ORDER BY citation."citationIndex" ASC
+      LIMIT 1
+    ) AS primary_citation ON true
+    LEFT JOIN LATERAL (
+      SELECT
+        COUNT(*)::int AS "citationCount",
+        COUNT(*) FILTER (WHERE citation.verified = true)::int AS "verifiedCitationCount"
+      FROM "ChecklistFindingCitation" AS citation
+      WHERE citation."findingId" = finding.id
+        AND citation."documentId" = ${input.documentId}
+    ) AS citation_counts ON true
+    WHERE finding."runId" = ${input.runId}
+      AND finding."documentId" = ${input.documentId}
+      ${cursorFilter}
+    ORDER BY question.position ASC, finding.id ASC
+    LIMIT ${take + 1}
+  `);
 
   const visibleRecords = records.slice(0, take);
-  const findingIds = visibleRecords.map((finding) => finding.id);
-  const verifiedCitationCounts = findingIds.length > 0
-    ? await prisma.checklistFindingCitation.groupBy({
-        by: ["findingId"],
-        where: {
-          findingId: {
-            in: findingIds
-          },
-          documentId: input.documentId,
-          verified: true
-        },
-        _count: {
-          _all: true
-        }
-      })
-    : [];
-  const verifiedCitationCountsByFindingId = new Map(
-    verifiedCitationCounts.map((count) => [count.findingId, count._count._all])
-  );
   const hasMore = records.length > take;
 
   return {
     documentId: input.documentId,
     runId: input.runId,
-    findings: visibleRecords.map((finding) =>
-      toChecklistFindingListItem(finding, verifiedCitationCountsByFindingId.get(finding.id) ?? 0)
-    ),
+    findings: visibleRecords.map(toChecklistFindingListItemFromRow),
     nextCursor: hasMore ? visibleRecords[visibleRecords.length - 1]?.id ?? null : null,
     hasMore
   };
@@ -3286,31 +3646,26 @@ export async function getOwnedLatestChecklistRunWorkspace(input: {
 }): Promise<LatestChecklistRunWorkspaceResponse> {
   const prisma = getPrisma();
 
-  const document = await prisma.document.findFirst({
-    where: {
-      id: input.documentId,
-      userId: input.userId,
-      archivedAt: null
-    },
-    select: {
-      id: true
-    }
-  });
+  const [document, run] = await Promise.all([
+    prisma.document.findFirst({
+      where: {
+        id: input.documentId,
+        userId: input.userId,
+        archivedAt: null
+      },
+      select: {
+        id: true
+      }
+    }),
+    findLatestChecklistRunSummaryForDocument(prisma, {
+      documentId: input.documentId,
+      userId: input.userId
+    })
+  ]);
 
   if (!document) {
     throw notFound("Document");
   }
-
-  const run = await prisma.checklistRun.findFirst({
-    where: {
-      documentId: input.documentId,
-      userId: input.userId
-    },
-    orderBy: {
-      createdAt: "desc"
-    },
-    select: DOCUMENT_CHECKLIST_RUN_SUMMARY_SELECT
-  });
 
   if (!run) {
     return {
@@ -3322,7 +3677,7 @@ export async function getOwnedLatestChecklistRunWorkspace(input: {
 
   return {
     documentId: input.documentId,
-    run: toChecklistRunSummary(run),
+    run,
     findings: await listChecklistRunFindingsForRun(prisma, {
       documentId: input.documentId,
       runId: run.id,

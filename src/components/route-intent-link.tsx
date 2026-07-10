@@ -6,18 +6,23 @@ import type { ComponentProps } from "react";
 
 type RouteIntentLinkProps = Omit<ComponentProps<typeof Link>, "prefetch">;
 
-const prefetchedRouteHrefs = new Set<string>();
+const ROUTE_PREFETCH_DEDUPE_MS = 60_000;
+
+const prefetchedRouteHrefs = new Map<string, number>();
 
 export function clearRouteIntentPrefetchCache(): void {
   prefetchedRouteHrefs.clear();
 }
 
 export function prefetchRouteHref(href: string, prefetch: (href: string) => void): void {
-  if (prefetchedRouteHrefs.has(href)) {
+  const now = Date.now();
+  const lastPrefetchedAt = prefetchedRouteHrefs.get(href);
+
+  if (lastPrefetchedAt !== undefined && now - lastPrefetchedAt < ROUTE_PREFETCH_DEDUPE_MS) {
     return;
   }
 
-  prefetchedRouteHrefs.add(href);
+  prefetchedRouteHrefs.set(href, now);
   prefetch(href);
 }
 

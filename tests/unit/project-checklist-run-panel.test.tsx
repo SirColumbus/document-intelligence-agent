@@ -52,6 +52,8 @@ function buildProjectRunDocument(overrides: Partial<ProjectChecklistRunDocumentD
     projectRunId: "project_run_123",
     projectId: "project_123",
     documentId: "doc_123",
+    fileName: "master-services-agreement.pdf",
+    displayName: "Master Services Agreement.pdf",
     projectDocumentId: "membership_123",
     documentRunId: status === "QUEUED" ? null : "document_run_123",
     status,
@@ -98,6 +100,7 @@ function buildProjectTiming(overrides: Partial<ProjectChecklistRunTimingResponse
         startedAt: "2026-06-29T12:00:00.000Z",
         completedAt: "2026-06-29T12:00:00.700Z",
         failedAt: null,
+        projectRunDocumentId: null,
         durationMs: 700,
         inputCount: null,
         outputCount: null,
@@ -122,6 +125,7 @@ function buildProjectTiming(overrides: Partial<ProjectChecklistRunTimingResponse
         startedAt: "2026-06-29T12:00:00.700Z",
         completedAt: "2026-06-29T12:00:02.700Z",
         failedAt: null,
+        projectRunDocumentId: null,
         durationMs: 2_000,
         inputCount: 1_200,
         outputCount: 180,
@@ -146,6 +150,7 @@ function buildProjectTiming(overrides: Partial<ProjectChecklistRunTimingResponse
         startedAt: "2026-06-29T12:00:02.700Z",
         completedAt: "2026-06-29T12:00:02.700Z",
         failedAt: null,
+        projectRunDocumentId: null,
         durationMs: 0,
         inputCount: 1,
         outputCount: null,
@@ -171,20 +176,53 @@ function buildProjectDocumentListResponse(input: {
   totalCount?: number;
   documents: Array<{
     id: string;
+    displayName?: string;
+    fileName?: string;
     status: string;
+    currentStage?: string;
+    stageStatus?: string;
+    stalled?: boolean;
+    message?: string;
     totalChunks: number;
     indexedChunks: number;
+    pageCount?: number | null;
+    percent?: number;
   }>;
-}): { data: { documents: Array<{ id: string; status: string; processingState: { progress: { totalChunks: number; indexedChunks: number } } }>; totalCount: number } } {
+}): { data: { documents: Array<{
+  id: string;
+  displayName: string;
+  fileName: string;
+  status: string;
+  processingState: {
+    currentStage: string;
+    stageStatus: string;
+    stalled: boolean;
+    message: string;
+    progress: {
+      totalChunks: number;
+      indexedChunks: number;
+      pageCount: number | null;
+      percent: number;
+    };
+  };
+}>; totalCount: number } } {
   return {
     data: {
       documents: input.documents.map((document) => ({
         id: document.id,
+        displayName: document.displayName ?? `${document.id}.pdf`,
+        fileName: document.fileName ?? `${document.id}.pdf`,
         status: document.status,
         processingState: {
+          currentStage: document.currentStage ?? "EMBEDDING_INDEXING",
+          stageStatus: document.stageStatus ?? "RUNNING",
+          stalled: document.stalled ?? false,
+          message: document.message ?? "Document processing is running.",
           progress: {
             totalChunks: document.totalChunks,
-            indexedChunks: document.indexedChunks
+            indexedChunks: document.indexedChunks,
+            pageCount: document.pageCount ?? null,
+            percent: document.percent ?? (document.totalChunks > 0 ? Math.round((document.indexedChunks / document.totalChunks) * 100) : 0)
           }
         }
       })),
@@ -274,7 +312,7 @@ test("refreshes document readiness and unlocks project checklist runs after inde
 
   const button = screen.getByRole("button", { name: "Run checklist for project" });
   expect(button).toBeDisabled();
-  expect(screen.getByText("1 of 2 project documents is still extracting or indexing. Checklist unlocks when indexing completes.")).toBeVisible();
+  expect(screen.getByText("Waiting for extraction, chunking, and indexing.")).toBeVisible();
 
   await act(async () => {
     await jest.advanceTimersByTimeAsync(0);
@@ -283,12 +321,74 @@ test("refreshes document readiness and unlocks project checklist runs after inde
   await waitFor(() => {
     expect(screen.getByRole("button", { name: "Run checklist for project" })).toBeEnabled();
   });
-  expect(screen.queryByText("1 of 2 project documents is still extracting or indexing. Checklist unlocks when indexing completes.")).not.toBeInTheDocument();
+  expect(screen.queryByText("Waiting for extraction, chunking, and indexing.")).not.toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledWith("/api/projects/project_123/documents", {
     cache: "no-store",
     method: "GET",
     signal: undefined
   });
+});
+
+test("shows per-document readiness while project documents are still processing", async () => {
+  fetchMock.mockImplementation((url: string) => {
+    if (url.includes("/documents")) {
+      return Promise.resolve(jsonResponse(buildProjectDocumentListResponse({
+        documents: [
+          {
+            id: "doc_123",
+            displayName: "Master Services Agreement.pdf",
+            status: "PROCESSING",
+            currentStage: "EMBEDDING_INDEXING",
+            totalChunks: 47,
+            indexedChunks: 18,
+            percent: 38
+          },
+          {
+            id: "doc_456",
+            displayName: "Lease Addendum.pdf",
+            status: "EXTRACTED",
+            currentStage: "READY_FOR_CHECKLIST",
+            stageStatus: "COMPLETED",
+            totalChunks: 12,
+            indexedChunks: 12,
+            percent: 100
+          }
+        ]
+      })));
+    }
+
+    return Promise.resolve(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: []
+      }
+    }));
+  });
+
+  render(<ProjectChecklistRunPanel
+    documentCount={2}
+    initialRuns={[]}
+    notReadyDocumentCount={1}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  expect(screen.getByText("Loading document status...")).toBeVisible();
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
+
+  await waitFor(() => {
+    expect(screen.getByText("Master Services Agreement.pdf")).toBeVisible();
+  });
+  expect(screen.getByText("Preparing documents")).toBeVisible();
+  expect(screen.getByText("Waiting for extraction, chunking, and indexing.")).toBeVisible();
+  const progressBar = screen.getByRole("progressbar", { name: "Document preparation progress" });
+  expect(progressBar).toHaveAttribute("aria-valuenow", "38");
+  expect(progressBar.firstElementChild).toHaveStyle({ width: "38%" });
+  expect(screen.getByText("Indexing - 18/47 chunks indexed")).toBeVisible();
+  expect(screen.queryByText("Lease Addendum.pdf")).not.toBeInTheDocument();
 });
 
 test("starts a project checklist run and shows running status", async () => {
@@ -441,6 +541,8 @@ test("shows per-document progress and model timing when timing data is available
           buildProjectRunDocument({
             id: "project_run_document_456",
             documentId: "doc_456",
+            fileName: "renewal-addendum.pdf",
+            displayName: "Renewal Addendum.pdf",
             status: "COMPLETED"
           })
         ]
@@ -448,11 +550,12 @@ test("shows per-document progress and model timing when timing data is available
     ]}
     projectId="project_123"
     refreshOnMount={false}
+    showOperationalTelemetry
   />);
 
-  expect(screen.getByText("Document 1")).toBeVisible();
-  expect(screen.getByText("Waiting on model capacity")).toBeVisible();
-  expect(screen.getByText("Document 2")).toBeVisible();
+  expect(screen.getByText("Master Services Agreement.pdf")).toBeVisible();
+  expect(screen.getByText("Starting checklist")).toBeVisible();
+  expect(screen.getByText("Renewal Addendum.pdf")).toBeVisible();
   expect(screen.getByText("2/2 checks complete")).toBeVisible();
 
   await act(async () => {
@@ -463,6 +566,118 @@ test("shows per-document progress and model timing when timing data is available
   });
   expect(screen.getByText("Model latency: 2.0s")).toBeVisible();
   expect(screen.getByText("Retries: 1")).toBeVisible();
+});
+
+test("hides operational model timing from non-admin users", async () => {
+  render(<ProjectChecklistRunPanel
+    documentCount={2}
+    initialRuns={[
+      buildProjectRun({
+        documents: [
+          buildProjectRunDocument({ status: "COMPLETED" })
+        ]
+      })
+    ]}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
+
+  expect(screen.queryByText(/Model latency:/)).not.toBeInTheDocument();
+  expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining("/timing"), expect.anything());
+});
+
+test("shows active backend phase before checklist findings are persisted", async () => {
+  const runningTiming = buildProjectTiming();
+  const modelTiming = runningTiming.waterfall[1]!;
+  fetchMock.mockImplementation((url: string) => {
+    if (url.includes("/timing")) {
+      return Promise.resolve(jsonResponse({
+        data: buildProjectTiming({
+          waterfall: [
+            {
+              ...modelTiming,
+              id: "timing_model_running",
+              phaseName: "provider_latency",
+              status: "RUNNING",
+              projectRunDocumentId: "project_run_document_123",
+              completedAt: null,
+              durationMs: null
+            }
+          ]
+        })
+      }));
+    }
+
+    return Promise.resolve(jsonResponse({
+      data: {
+        projectId: "project_123",
+        runs: [
+          buildProjectRun({
+            documents: [
+              buildProjectRunDocument({
+                completedQuestions: 0,
+                status: "RUNNING_CHECKLIST"
+              })
+            ]
+          })
+        ]
+      }
+    }));
+  });
+
+  render(<ProjectChecklistRunPanel
+    documentCount={1}
+    initialRuns={[
+      buildProjectRun({
+        completedDocuments: 0,
+        completedQuestions: 0,
+        documents: [
+          buildProjectRunDocument({
+            completedQuestions: 0,
+            status: "RUNNING_CHECKLIST"
+          })
+        ]
+      })
+    ]}
+    projectId="project_123"
+    refreshOnMount={false}
+    showOperationalTelemetry
+  />);
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(0);
+  });
+
+  await waitFor(() => {
+    expect(screen.getAllByText("Analyzing with model").length).toBeGreaterThan(0);
+  });
+  expect(screen.queryByText("0/2 checks persisted")).not.toBeInTheDocument();
+});
+
+test("does not crash when a stale project run snapshot has no document names", () => {
+  const staleDocument = buildProjectRunDocument({
+    status: "STARTING_CHECKLIST"
+  }) as Partial<ProjectChecklistRunDocumentDetails>;
+  delete staleDocument.displayName;
+  delete staleDocument.fileName;
+
+  render(<ProjectChecklistRunPanel
+    documentCount={1}
+    initialRuns={[
+      buildProjectRun({
+        documents: [staleDocument as ProjectChecklistRunDocumentDetails]
+      })
+    ]}
+    projectId="project_123"
+    refreshOnMount={false}
+  />);
+
+  expect(screen.getByText("Document 1")).toBeVisible();
+  expect(screen.getByText("Starting checklist")).toBeVisible();
 });
 
 test("polls a running project checklist run until completion", async () => {
@@ -513,7 +728,7 @@ test("polls a running project checklist run until completion", async () => {
   expect(screen.getByRole("button", { name: "Run checklist again" })).toBeEnabled();
 });
 
-test("backs off project checklist polling while run progress is unchanged", async () => {
+test("keeps running project checklist polling on a short capped interval", async () => {
   fetchMock
     .mockResolvedValueOnce(jsonResponse({
       data: {
@@ -542,7 +757,13 @@ test("backs off project checklist polling while run progress is unchanged", asyn
   />);
 
   await act(async () => {
-    jest.advanceTimersByTime(2500);
+    jest.advanceTimersByTime(1499);
+  });
+
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  await act(async () => {
+    jest.advanceTimersByTime(1);
   });
 
   await waitFor(() => {
@@ -550,7 +771,7 @@ test("backs off project checklist polling while run progress is unchanged", asyn
   });
 
   await act(async () => {
-    jest.advanceTimersByTime(4999);
+    jest.advanceTimersByTime(2999);
   });
 
   expect(fetchMock).toHaveBeenCalledTimes(1);

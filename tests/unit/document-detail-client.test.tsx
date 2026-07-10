@@ -9,6 +9,7 @@ import type {
   ChecklistRunSummary,
   DocumentDetails,
   DocumentWorkspaceStatus,
+  LatestChecklistRunSummaryResponse,
   LatestChecklistRunWorkspaceResponse,
   QueueHealthResponse
 } from "@/types/api";
@@ -274,10 +275,16 @@ function buildDocumentWorkspaceStatus(document: DocumentDetails): DocumentWorksp
   };
 }
 
-function latestChecklistRunWorkspaceResponse(run: ChecklistRunDetails | null): LatestChecklistRunWorkspaceResponse {
+function latestChecklistRunSummaryResponse(run: ChecklistRunDetails | null): LatestChecklistRunSummaryResponse {
   return {
     documentId: "doc_123",
-    run: run ? buildChecklistRunSummary(run) : null,
+    run: run ? buildChecklistRunSummary(run) : null
+  };
+}
+
+function latestChecklistRunWorkspaceResponse(run: ChecklistRunDetails | null): LatestChecklistRunWorkspaceResponse {
+  return {
+    ...latestChecklistRunSummaryResponse(run),
     findings: run ? buildChecklistFindingListResponse(run) : null
   };
 }

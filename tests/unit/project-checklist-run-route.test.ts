@@ -104,6 +104,8 @@ function buildProjectRun(): ProjectChecklistRunDetails {
         projectRunId: "project_run_123",
         projectId: "project_123",
         documentId: "doc_123",
+        fileName: "agreement.pdf",
+        displayName: "Agreement.pdf",
         projectDocumentId: "membership_123",
         documentRunId: null,
         status: "RUNNING_CHECKLIST",

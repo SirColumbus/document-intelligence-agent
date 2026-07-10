@@ -7,6 +7,7 @@ import { APP_AUTH_SESSION_COOKIE, SUPABASE_ACCESS_TOKEN_COOKIE } from "@/lib/aut
 import { verifyAppAuthSession, type AppAuthSessionUser } from "@/lib/auth/app-session";
 import {
   TRUSTED_AUTH_USER_EMAIL_HEADER,
+  TRUSTED_AUTH_USER_APP_METADATA_HEADER,
   TRUSTED_AUTH_USER_ID_HEADER,
   TRUSTED_AUTH_USER_NAME_HEADER,
   TRUSTED_AUTH_USER_SIGNED_AT_HEADER,
@@ -42,16 +43,25 @@ function readMetadataString(metadata: unknown, keys: string[]): string | undefin
   return undefined;
 }
 
+function readMetadataRecord(metadata: unknown): Record<string, unknown> | undefined {
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : undefined;
+}
+
 function throwAuthProviderUnavailable(error: unknown): never {
   logServerError("Supabase auth provider unavailable during current user lookup.", error);
   throw authProviderUnavailable();
 }
 
 function toTrustedAuthUser(user: User): TrustedAuthUser {
+  const appMetadata = readMetadataRecord(user.app_metadata);
+
   return {
     id: user.id,
     email: user.email,
     name: readMetadataString(user.user_metadata, ["name", "full_name", "display_name"]),
+    ...(appMetadata ? { app_metadata: appMetadata } : {}),
     user_metadata: user.user_metadata
   };
 }
@@ -61,6 +71,7 @@ function appSessionUserToTrustedAuthUser(user: AppAuthSessionUser): TrustedAuthU
     id: user.id,
     email: user.email,
     name: user.name,
+    ...(user.app_metadata ? { app_metadata: user.app_metadata } : {}),
     user_metadata: user.name ? { name: user.name } : undefined
   };
 }
@@ -74,6 +85,7 @@ async function getForwardedAuthUser(): Promise<TrustedAuthUser | null> {
 
   const email = headerStore.get(TRUSTED_AUTH_USER_EMAIL_HEADER) ?? undefined;
   const name = headerStore.get(TRUSTED_AUTH_USER_NAME_HEADER) ?? undefined;
+  const appMetadataHeader = headerStore.get(TRUSTED_AUTH_USER_APP_METADATA_HEADER);
   const signature = headerStore.get(TRUSTED_AUTH_USER_SIGNATURE_HEADER);
   const signedAt = headerStore.get(TRUSTED_AUTH_USER_SIGNED_AT_HEADER);
   const signingSecret = getOptionalTrustedAuthHeaderSecret();
@@ -81,10 +93,24 @@ async function getForwardedAuthUser(): Promise<TrustedAuthUser | null> {
     return null;
   }
 
+  let appMetadata: Record<string, unknown> | undefined;
+  if (appMetadataHeader) {
+    try {
+      const parsedMetadata: unknown = JSON.parse(appMetadataHeader);
+      appMetadata = readMetadataRecord(parsedMetadata);
+      if (!appMetadata) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
   const user = {
     id,
     email,
     name,
+    app_metadata: appMetadata,
     user_metadata: name ? { name } : undefined
   };
 

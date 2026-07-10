@@ -1,15 +1,20 @@
 import {
   DATABASE_EMBEDDING_VECTOR_DIMENSIONS,
   getEmbeddingProviderId,
+  getModelProviderId,
+  getModelProviderIdForOperation,
   getOptionalSupabasePublicConfig,
   getOptionalSupabaseStorageConfig,
   getOptionalTextractConfig,
   isDatabaseConfigured,
   isSupabaseAuthConfigured,
   isSupabaseStorageConfigured,
+  requireAnthropicModelConfig,
   requireEmbeddingProviderConfig,
+  requireGlmModelConfig,
   requireJinaAiEmbeddingConfig,
   requireVoyageEmbeddingConfig,
+  requireModelProviderConfig,
   requireDatabaseUrl,
   requireSupabaseStorageConfig
 } from "@/lib/env";
@@ -20,6 +25,14 @@ const originalSupabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 const originalSupabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const originalSupabaseStorageBucket = process.env.SUPABASE_STORAGE_BUCKET;
 const originalAnthropicApiKey = process.env.ANTHROPIC_API_KEY;
+const originalAnthropicModel = process.env.ANTHROPIC_MODEL;
+const originalModelProvider = process.env.MODEL_PROVIDER;
+const originalDocumentTypeDetectionProvider = process.env.MODEL_PROVIDER_DOCUMENT_TYPE_DETECTION;
+const originalStructuredExtractionProvider = process.env.MODEL_PROVIDER_STRUCTURED_EXTRACTION;
+const originalModelMaxUsdPerCall = process.env.MODEL_MAX_USD_PER_CALL;
+const originalGlmApiKey = process.env.GLM_API_KEY;
+const originalGlmModel = process.env.GLM_MODEL;
+const originalGlmApiBaseUrl = process.env.GLM_API_BASE_URL;
 const originalEmbeddingProvider = process.env.EMBEDDING_PROVIDER;
 const originalVoyageApiKey = process.env.VOYAGE_API_KEY;
 const originalVoyageEmbeddingModel = process.env.VOYAGE_EMBEDDING_MODEL;
@@ -69,6 +82,54 @@ afterEach(() => {
     process.env.ANTHROPIC_API_KEY = originalAnthropicApiKey;
   } else {
     delete process.env.ANTHROPIC_API_KEY;
+  }
+
+  if (typeof originalAnthropicModel === "string") {
+    process.env.ANTHROPIC_MODEL = originalAnthropicModel;
+  } else {
+    delete process.env.ANTHROPIC_MODEL;
+  }
+
+  if (typeof originalModelProvider === "string") {
+    process.env.MODEL_PROVIDER = originalModelProvider;
+  } else {
+    delete process.env.MODEL_PROVIDER;
+  }
+
+  if (typeof originalDocumentTypeDetectionProvider === "string") {
+    process.env.MODEL_PROVIDER_DOCUMENT_TYPE_DETECTION = originalDocumentTypeDetectionProvider;
+  } else {
+    delete process.env.MODEL_PROVIDER_DOCUMENT_TYPE_DETECTION;
+  }
+
+  if (typeof originalStructuredExtractionProvider === "string") {
+    process.env.MODEL_PROVIDER_STRUCTURED_EXTRACTION = originalStructuredExtractionProvider;
+  } else {
+    delete process.env.MODEL_PROVIDER_STRUCTURED_EXTRACTION;
+  }
+
+  if (typeof originalModelMaxUsdPerCall === "string") {
+    process.env.MODEL_MAX_USD_PER_CALL = originalModelMaxUsdPerCall;
+  } else {
+    delete process.env.MODEL_MAX_USD_PER_CALL;
+  }
+
+  if (typeof originalGlmApiKey === "string") {
+    process.env.GLM_API_KEY = originalGlmApiKey;
+  } else {
+    delete process.env.GLM_API_KEY;
+  }
+
+  if (typeof originalGlmModel === "string") {
+    process.env.GLM_MODEL = originalGlmModel;
+  } else {
+    delete process.env.GLM_MODEL;
+  }
+
+  if (typeof originalGlmApiBaseUrl === "string") {
+    process.env.GLM_API_BASE_URL = originalGlmApiBaseUrl;
+  } else {
+    delete process.env.GLM_API_BASE_URL;
   }
 
   if (typeof originalEmbeddingProvider === "string") {
@@ -224,6 +285,64 @@ test("rejects partial AWS Textract configuration", () => {
   delete process.env.AWS_SECRET_ACCESS_KEY;
 
   expect(() => getOptionalTextractConfig()).toThrow("Invalid AWS Textract environment configuration.");
+});
+
+test("defaults model calls to Anthropic unless an operation override is configured", () => {
+  delete process.env.MODEL_PROVIDER;
+  delete process.env.MODEL_PROVIDER_DOCUMENT_TYPE_DETECTION;
+
+  expect(getModelProviderId()).toBe("anthropic");
+  expect(getModelProviderIdForOperation("document_type_detection")).toBe("anthropic");
+
+  process.env.MODEL_PROVIDER_DOCUMENT_TYPE_DETECTION = "glm";
+
+  expect(getModelProviderIdForOperation("document_type_detection")).toBe("glm");
+  expect(getModelProviderIdForOperation("structured_extraction")).toBe("anthropic");
+});
+
+test("rejects unsupported model provider selectors", () => {
+  process.env.MODEL_PROVIDER = "unapproved-provider";
+
+  expect(() => getModelProviderId()).toThrow("Invalid model provider configuration");
+});
+
+test("returns Anthropic model config with an optional spend cap", () => {
+  process.env.ANTHROPIC_API_KEY = "anthropic-key";
+  process.env.ANTHROPIC_MODEL = "claude-sonnet-4-6";
+  process.env.MODEL_MAX_USD_PER_CALL = "0.025";
+
+  expect(requireAnthropicModelConfig()).toEqual({
+    apiKey: "anthropic-key",
+    model: "claude-sonnet-4-6",
+    maxUsdPerCall: 0.025
+  });
+});
+
+test("returns GLM model config with the free flash model by default", () => {
+  process.env.GLM_API_KEY = "glm-key";
+  delete process.env.GLM_MODEL;
+  delete process.env.GLM_API_BASE_URL;
+
+  expect(requireGlmModelConfig()).toEqual({
+    apiKey: "glm-key",
+    model: "glm-4.7-flash",
+    endpoint: "https://api.z.ai/api/paas/v4",
+    maxUsdPerCall: undefined
+  });
+});
+
+test("returns selected model provider config", () => {
+  process.env.MODEL_PROVIDER = "glm";
+  process.env.GLM_API_KEY = "glm-key";
+  process.env.GLM_MODEL = "glm-4.7-flash";
+
+  expect(requireModelProviderConfig()).toEqual({
+    provider: "glm",
+    apiKey: "glm-key",
+    model: "glm-4.7-flash",
+    endpoint: "https://api.z.ai/api/paas/v4",
+    maxUsdPerCall: undefined
+  });
 });
 
 test("returns Voyage embedding config when all embedding values are present", () => {

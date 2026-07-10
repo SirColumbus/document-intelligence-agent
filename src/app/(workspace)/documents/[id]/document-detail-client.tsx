@@ -36,6 +36,7 @@ import type {
   DeleteDocumentResponse,
   DocumentDetails,
   DocumentWorkspaceStatus,
+  LatestChecklistRunSummaryResponse,
   LatestChecklistRunWorkspaceResponse,
   QueueHealthResponse,
   QueueExtractionResponse,
@@ -512,12 +513,11 @@ function isDocumentWorkspaceStatus(value: unknown): value is DocumentWorkspaceSt
   );
 }
 
-function isLatestChecklistRunWorkspaceResponse(value: unknown): value is LatestChecklistRunWorkspaceResponse {
+function isLatestChecklistRunSummaryResponse(value: unknown): value is LatestChecklistRunSummaryResponse {
   return (
     isRecord(value) &&
     typeof value.documentId === "string" &&
-    (value.run === null || isChecklistRunSummary(value.run)) &&
-    (value.findings === null || isChecklistFindingListResponse(value.findings))
+    (value.run === null || isChecklistRunSummary(value.run))
   );
 }
 
@@ -531,6 +531,15 @@ function isChecklistFindingListResponse(value: unknown): value is ChecklistFindi
     isOptionalString(value.nextCursor) &&
     typeof value.hasMore === "boolean"
   );
+}
+
+function isLatestChecklistRunWorkspaceResponse(value: unknown): value is LatestChecklistRunWorkspaceResponse {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  const findings = value.findings;
+  return isLatestChecklistRunSummaryResponse(value) && (findings === null || isChecklistFindingListResponse(findings));
 }
 
 function isChecklistFindingCitationsResponse(value: unknown): value is ChecklistFindingCitationsResponse {
@@ -1018,6 +1027,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const [pollError, setPollError] = useState<string | null>(null);
   const [lastQueueMode, setLastQueueMode] = useState<QueueExtractionResponse["queueMode"] | null>(null);
   const previousDocumentStatusRef = useRef<DocumentDetails["status"]>(initialDocument.status);
+  const initialWorkspaceHydratedRef = useRef(initialDocument.workspaceLoaded !== false);
   const indexingProgress = document.indexingProgress;
   const processingState = document.processingState;
   const indexingProgressText = formatIndexingProgress(indexingProgress);
@@ -1053,7 +1063,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const canRetryProcessing = processingState.retryable && !isRetrying;
   const canStartNewChecklistRun = !checklistRun || checklistRun.status === "FAILED";
   const checklistUnavailableReason =
-    isWorkspaceLoading || isChecklistWorkspaceLoading
+    isWorkspaceLoading || (!checklistRun && isChecklistWorkspaceLoading)
       ? "Loading latest checklist status and cited findings."
       : pollError
         ? "Could not load latest checklist status. Refresh before running the checklist."
@@ -1101,7 +1111,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not refresh document status.");
   }, [document.id]);
 
-  const refreshChecklistWorkspace = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<LatestChecklistRunWorkspaceResponse> => {
+  const refreshLatestChecklistWorkspace = useCallback(async (options: { signal?: AbortSignal } = {}): Promise<LatestChecklistRunWorkspaceResponse> => {
     const searchParams = new URLSearchParams({
       take: String(CHECKLIST_FINDING_PAGE_SIZE)
     });
@@ -1115,34 +1125,31 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     if (response.ok && isApiSuccessResponse<LatestChecklistRunWorkspaceResponse>(payload, isLatestChecklistRunWorkspaceResponse)) {
       startTransition(() => {
         setChecklistRunSummary(payload.data.run);
-        if (!payload.data.run || !payload.data.findings) {
+        if (payload.data.findings) {
+          setChecklistFindings(payload.data.findings.findings);
+          setChecklistFindingsLoaded(true);
+          setChecklistFindingsNextCursor(payload.data.findings.nextCursor);
+          setHasMoreChecklistFindings(payload.data.findings.hasMore);
+          setSelectedItem((currentItem) => {
+            if (!currentItem) {
+              return null;
+            }
+
+            return payload.data.findings?.findings.find((finding) => finding.id === currentItem.id) ?? null;
+          });
+        } else {
           setChecklistFindings([]);
           setChecklistFindingsLoaded(true);
           setChecklistFindingsNextCursor(null);
           setHasMoreChecklistFindings(false);
           setSelectedItem(null);
-          setPollError(null);
-          return;
         }
-
-        const findings = payload.data.findings.findings;
-        setChecklistFindings(findings);
-        setChecklistFindingsLoaded(true);
-        setChecklistFindingsNextCursor(payload.data.findings.nextCursor);
-        setHasMoreChecklistFindings(payload.data.findings.hasMore);
-        setSelectedItem((currentItem) => {
-          if (!currentItem) {
-            return null;
-          }
-
-          return findings.find((finding) => finding.id === currentItem.id) ?? null;
-        });
         setPollError(null);
       });
       return payload.data;
     }
 
-    throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load checklist workspace.");
+    throw new Error(isApiErrorResponse(payload) ? payload.error : "Could not load latest checklist workspace.");
   }, [document.id]);
 
   const loadChecklistFindings = useCallback(async (options: {
@@ -1516,17 +1523,18 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     previousDocumentStatusRef.current = document.status;
 
     if (previousStatus !== "EXTRACTED" && document.status === "EXTRACTED") {
+      initialWorkspaceHydratedRef.current = false;
       setChecklistFindingsLoaded(false);
     }
   }, [document.status]);
 
   useEffect(() => {
-    if (initialDocument.workspaceLoaded !== false && checklistFindingsLoaded) {
+    if (initialWorkspaceHydratedRef.current && checklistFindingsLoaded) {
       return undefined;
     }
 
     const shouldLoadChecklistWorkspace = document.status === "EXTRACTED";
-    if (!shouldLoadChecklistWorkspace && initialDocument.workspaceLoaded !== false) {
+    if (!shouldLoadChecklistWorkspace && initialWorkspaceHydratedRef.current) {
       return undefined;
     }
 
@@ -1538,6 +1546,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
         if (initialDocument.workspaceLoaded === false) {
           await refreshDocumentStatus({ signal: abortController.signal });
         }
+        initialWorkspaceHydratedRef.current = true;
         setChecklistFindingsLoaded(true);
         return;
       }
@@ -1545,20 +1554,21 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
       if (initialDocument.workspaceLoaded === false) {
         const statusHydration = refreshDocumentStatus({ signal: abortController.signal });
         try {
-          await refreshChecklistWorkspace({ signal: abortController.signal });
+          await refreshLatestChecklistWorkspace({ signal: abortController.signal });
+          if (!cancelled) {
+            setIsWorkspaceLoading(false);
+          }
+          initialWorkspaceHydratedRef.current = true;
+          await statusHydration.catch(() => undefined);
         } catch (error) {
           await statusHydration.catch(() => undefined);
           throw error;
         }
-
-        if (!cancelled) {
-          setIsWorkspaceLoading(false);
-        }
-        await statusHydration;
         return;
       }
 
-      await refreshChecklistWorkspace({ signal: abortController.signal });
+      await refreshLatestChecklistWorkspace({ signal: abortController.signal });
+      initialWorkspaceHydratedRef.current = true;
     })()
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") {
@@ -1577,7 +1587,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
       cancelled = true;
       abortController.abort();
     };
-  }, [checklistFindingsLoaded, document.status, initialDocument.workspaceLoaded, refreshChecklistWorkspace, refreshDocumentStatus]);
+  }, [checklistFindingsLoaded, document.status, initialDocument.workspaceLoaded, refreshDocumentStatus, refreshLatestChecklistWorkspace]);
 
   useAdaptivePolling({
     enabled: shouldPollDocumentStatus,
@@ -1596,7 +1606,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
     maxIntervalMs: DOCUMENT_POLL_MAX_INTERVAL_MS,
     resetKey: checklistRunPollResetKey,
     poll: async ({ signal }) => {
-      await refreshChecklistWorkspace({ signal });
+      await refreshLatestChecklistWorkspace({ signal });
     },
     onError: (error: unknown) => {
       setPollError(error instanceof Error ? error.message : "Could not refresh checklist run.");
@@ -1656,7 +1666,7 @@ export function DocumentDetailClient({ initialDocument, initialQueueHealth = nul
   const checklistSummary =
     checklistStartStage
       ? `${checklistStartStage.label}. ${checklistStartStage.description}`
-      : isWorkspaceLoading || isChecklistWorkspaceLoading
+      : isWorkspaceLoading || (!checklistRun && isChecklistWorkspaceLoading)
       ? "Loading verified checklist findings and citations."
       : checklistRun?.status === "FAILED"
       ? (checklistRun.failureReason ?? "Checklist run failed. Retry the checklist when processing is ready.")

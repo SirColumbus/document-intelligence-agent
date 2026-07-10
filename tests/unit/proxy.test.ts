@@ -10,14 +10,21 @@ import {
 } from "@/lib/auth/session-cookies";
 import { signAppAuthSession } from "@/lib/auth/app-session";
 import {
+  TRUSTED_AUTH_USER_APP_METADATA_HEADER,
   TRUSTED_AUTH_USER_EMAIL_HEADER,
   TRUSTED_AUTH_USER_ID_HEADER,
   TRUSTED_AUTH_USER_NAME_HEADER,
   TRUSTED_AUTH_USER_SIGNED_AT_HEADER,
   TRUSTED_AUTH_USER_SIGNATURE_HEADER
 } from "@/lib/auth/trusted-auth-headers";
+import { logServerError } from "@/lib/server/logger";
+
+jest.mock("@/lib/server/logger", () => ({
+  logServerError: jest.fn()
+}));
 
 const fetchMock = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>();
+const logServerErrorMock = logServerError as jest.MockedFunction<typeof logServerError>;
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -68,6 +75,31 @@ describe("proxy auth refresh", () => {
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_EMAIL_HEADER}`)).toBe("user@example.com");
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_NAME_HEADER}`)).toBe("Test User");
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_SIGNED_AT_HEADER}`)).toMatch(/^\d+$/);
+    expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_SIGNATURE_HEADER}`)).toMatch(/^[a-f0-9]{64}$/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards signed app metadata from a valid local app session", async () => {
+    const appSession = await signAppAuthSession({
+      id: "admin_123",
+      email: "admin@example.com",
+      name: "Admin User",
+      app_metadata: {
+        role: "admin"
+      }
+    }, "service-role-key", 3600);
+
+    const request = new NextRequest("http://localhost/library", {
+      headers: {
+        cookie: `${SUPABASE_ACCESS_TOKEN_COOKIE}=access-token; ${APP_AUTH_SESSION_COOKIE}=${appSession}`
+      }
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_ID_HEADER}`)).toBe("admin_123");
+    expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_APP_METADATA_HEADER}`)).toBe(JSON.stringify({ role: "admin" }));
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_SIGNATURE_HEADER}`)).toMatch(/^[a-f0-9]{64}$/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -173,6 +205,29 @@ describe("proxy auth refresh", () => {
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_ID_HEADER}`)).toBe("user_123");
     expect(response.headers.get(`x-middleware-request-${TRUSTED_AUTH_USER_ID_HEADER}`)).not.toBe("stale-user");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns 503 without clearing cookies when Supabase Auth refresh cannot be reached", async () => {
+    const providerError = new TypeError("fetch failed");
+    fetchMock.mockRejectedValue(providerError);
+
+    const request = new NextRequest("http://localhost/library", {
+      headers: {
+        cookie: `${SUPABASE_REFRESH_TOKEN_COOKIE}=old-refresh-token`
+      }
+    });
+
+    const response = await proxy(request);
+    const payload = await response.json() as { code?: string; error?: string };
+
+    expect(response.status).toBe(503);
+    expect(payload).toEqual({
+      error: "Authentication provider is temporarily unavailable. Please try again.",
+      code: "INTERNAL_ERROR"
+    });
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(logServerErrorMock).toHaveBeenCalledWith("Supabase auth provider unavailable during proxy auth refresh.", providerError);
   });
 
   it("redirects and clears auth cookies when no valid local app session or refresh token exists", async () => {
